@@ -96,6 +96,19 @@ pub struct MockFaults {
     /// If set, `GET /v2/pens/{group_id}/entries` serves a truncated stale log prefix capped at
     /// `seq <= limit` while keeping the real pen head ahead on the server (`D-134`).
     pub stale_head_limit_on_entries: Option<u64>,
+    /// If set, overrides selected top-level metadata fields (`head_seq`, `owner_epoch`, `frozen`)
+    /// in `GET /v2/pens/{group_id}/entries` JSON responses without changing the signed entries
+    /// (simulates a lying registry disagreeing with the verified authority log head, `D-134`).
+    pub entries_meta_override: Option<EntriesMetaOverride>,
+}
+
+/// Optional top-level metadata field overrides injected into `GET /v2/pens/{group_id}/entries`
+/// responses to test fail-closed head-vs-metadata verification (`D-134`).
+#[derive(Debug, Clone, Default)]
+pub struct EntriesMetaOverride {
+    pub head_seq: Option<u64>,
+    pub owner_epoch: Option<u64>,
+    pub frozen: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -343,6 +356,12 @@ impl MockRegistry {
             .unwrap()
             .faults
             .stale_head_limit_on_entries = limit;
+    }
+
+    /// Overrides selected top-level metadata fields (`head_seq`, `owner_epoch`, `frozen`) in
+    /// `GET /v2/pens/{group_id}/entries` JSON responses without modifying the signed entries.
+    pub fn set_entries_meta_override(&self, ov: Option<EntriesMetaOverride>) {
+        self.inner.lock().unwrap().faults.entries_meta_override = ov;
     }
 
     /// Marks (or unmarks) `group_id` as having an active Stripe subscription blocking `DeletePen`.
@@ -1508,7 +1527,7 @@ async fn handle_get_entries(
             "caller is not an active member, owner, or recovery key of this pen",
         );
     }
-    let page = if let Some(max_seq) = guard
+    let mut page = if let Some(max_seq) = guard
         .faults
         .stale_head_limit_on_entries
         .filter(|&lim| lim >= 1 && lim < pen.state.head_seq())
@@ -1529,6 +1548,19 @@ async fn handle_get_entries(
     } else {
         build_entries_page_json(group_id, pen, &guard.fleet_relay_urls, since_seq, limit)
     };
+    if let Some(ref ov) = guard.faults.entries_meta_override
+        && let Some(obj) = page.as_object_mut()
+    {
+        if let Some(hs) = ov.head_seq {
+            obj.insert("head_seq".to_owned(), serde_json::json!(hs));
+        }
+        if let Some(oe) = ov.owner_epoch {
+            obj.insert("owner_epoch".to_owned(), serde_json::json!(oe));
+        }
+        if let Some(fr) = ov.frozen {
+            obj.insert("frozen".to_owned(), serde_json::json!(fr));
+        }
+    }
     json_resp(StatusCode::OK, page)
 }
 

@@ -1765,3 +1765,410 @@ async fn d134_crash_after_rotate_owner_resume_restores_retired_handles_both_case
 
     fx2.shutdown().await;
 }
+
+/// Regression test killing mutation M7 (`recovery.rs:1887`): blank-machine planning MUST fail
+/// closed whenever `GET /v2/pens/{group_id}/entries` top-level metadata (`head_seq`,
+/// `owner_epoch`, or `frozen`) disagrees with the cryptographically verified authority log head.
+#[tokio::test]
+async fn d134_blank_machine_entries_metadata_mismatch_fails_closed() {
+    use crate::mock_registry::EntriesMetaOverride;
+
+    let fx = D134Fixture::setup("metahead", "owner", true, true).await;
+    let blank_dir = fx.root.child("blank-meta");
+    std::fs::create_dir_all(&blank_dir).unwrap();
+    let blank_store = ClientStore::open(blank_dir.clone()).unwrap();
+    let phrase = fx.dag.rec_bundle.phrase.clone();
+    let real_head_seq = fx.dag.state.head_seq();
+    let real_owner_epoch = fx.dag.state.owner_epoch();
+
+    // 1. Mismatched `head_seq` MUST fail closed.
+    fx.registry
+        .set_entries_meta_override(Some(EntriesMetaOverride {
+            head_seq: Some(real_head_seq + 1),
+            ..Default::default()
+        }));
+    let err_head_seq = plan_blank_machine_recovery(
+        &blank_store,
+        fx.reg_url.clone(),
+        &phrase,
+        RecoveryRevocationPolicy::Stolen,
+        Some("metahead"),
+        true,
+        false,
+    )
+    .await
+    .expect_err("mismatched /entries head_seq must fail closed");
+    assert!(
+        err_head_seq
+            .to_string()
+            .contains("disagrees with cryptographically verified authority log head"),
+        "unexpected head_seq mismatch error: {err_head_seq}"
+    );
+
+    // 2. Mismatched `owner_epoch` MUST fail closed.
+    fx.registry
+        .set_entries_meta_override(Some(EntriesMetaOverride {
+            owner_epoch: Some(real_owner_epoch + 1),
+            ..Default::default()
+        }));
+    let err_epoch = plan_blank_machine_recovery(
+        &blank_store,
+        fx.reg_url.clone(),
+        &phrase,
+        RecoveryRevocationPolicy::Stolen,
+        Some("metahead"),
+        true,
+        false,
+    )
+    .await
+    .expect_err("mismatched /entries owner_epoch must fail closed");
+    assert!(
+        err_epoch
+            .to_string()
+            .contains("disagrees with cryptographically verified authority log head"),
+        "unexpected owner_epoch mismatch error: {err_epoch}"
+    );
+
+    // 3. Mismatched `frozen` flag MUST fail closed.
+    fx.registry
+        .set_entries_meta_override(Some(EntriesMetaOverride {
+            frozen: Some(true),
+            ..Default::default()
+        }));
+    let err_frozen = plan_blank_machine_recovery(
+        &blank_store,
+        fx.reg_url.clone(),
+        &phrase,
+        RecoveryRevocationPolicy::Stolen,
+        Some("metahead"),
+        true,
+        false,
+    )
+    .await
+    .expect_err("mismatched /entries frozen flag must fail closed");
+    assert!(
+        err_frozen
+            .to_string()
+            .contains("disagrees with cryptographically verified authority log head"),
+        "unexpected frozen mismatch error: {err_frozen}"
+    );
+
+    // 4. Clearing the metadata fault restores clean blank-machine planning.
+    fx.registry.set_entries_meta_override(None);
+    let plan_ok = plan_blank_machine_recovery(
+        &blank_store,
+        fx.reg_url.clone(),
+        &phrase,
+        RecoveryRevocationPolicy::Stolen,
+        Some("metahead"),
+        true,
+        false,
+    )
+    .await
+    .expect("matching /entries metadata must plan cleanly");
+    assert_eq!(plan_ok.group_id, fx.group_id);
+
+    fx.shutdown().await;
+}
+
+/// Regression test killing mutation M12 (`recovery.rs:2186`): passing a surviving client-only
+/// device (`is_host == false`) inside `confirmed_surviving_hosts` MUST bail fail-closed BEFORE
+/// signing or appending any `RotateOwner` or `IssueCertGrant` entry.
+#[tokio::test]
+async fn d134_confirmed_surviving_hosts_rejects_client_only_survivor_with_zero_mutations() {
+    let mut fx = D134Fixture::setup("clientonlychk", "owner", true, true).await;
+    let (client_pk, _) = fx
+        .add_device_on_registry("alice", "alice-phone", false, Some([0x22; 16]), None)
+        .await;
+    fx.publish_current_directory().await;
+
+    let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let hot = open_hot_keychain(&fx.owner_dir).unwrap();
+    let owner = open_owner_vault(&fx.owner_dir).unwrap();
+    let phrase = fx.dag.rec_bundle.phrase.clone();
+
+    let pre_state = fx.registry.authority_state(fx.group_id).unwrap();
+    let pre_head_seq = pre_state.head_seq();
+    let pre_owner_epoch = pre_state.owner_epoch();
+    let pre_grants = pre_state.active_grants().clone();
+    assert!(!pre_state.is_host_active(&client_pk));
+
+    let plan = plan_recover_rotate_owner_with_options(
+        &store,
+        "clientonlychk",
+        &phrase,
+        RecoveryRevocationPolicy::Surgical {
+            revoked_devices: BTreeSet::new(),
+        },
+        None,
+        false,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(plan.kept_devices.contains(&client_pk));
+
+    let err = Box::pin(execute_recover_rotate_owner_with_options(
+        &mut store,
+        &hot,
+        &owner,
+        &phrase,
+        plan,
+        RecoveryExecuteOptions {
+            confirmed_surviving_hosts: BTreeSet::from([client_pk]),
+            blank_machine_enroll: None,
+            seal_password: None,
+        },
+    ))
+    .await
+    .expect_err("passing a client-only survivor in confirmed_surviving_hosts must fail closed");
+    assert!(
+        err.to_string().contains("not an active host"),
+        "expected non-host error, got: {err}"
+    );
+
+    // Registry MUST remain completely untouched (zero RotateOwner, zero IssueCertGrant)!
+    let post_state = fx.registry.authority_state(fx.group_id).unwrap();
+    assert_eq!(post_state.head_seq(), pre_head_seq);
+    assert_eq!(post_state.owner_epoch(), pre_owner_epoch);
+    assert_eq!(post_state.active_grants(), &pre_grants);
+    assert!(
+        load_staged_recovery(&fx.owner_dir, &fx.group_id)
+            .unwrap()
+            .is_none(),
+        "pre-flight rejection must not leave staged recovery state"
+    );
+
+    fx.shutdown().await;
+}
+
+/// Negative security regression test (`@swinherd` #297): a malicious registry serves a forged,
+/// self-consistent Genesis log reusing the victim's public `pk_recovery` and `ek_recovery` under
+/// an attacker-controlled `pk_owner`. Blank-machine recovery MUST fail closed at
+/// `decrypt_recovery_dk` (with ZERO degraded fallback, ZERO entries signed or submitted, and
+/// ZERO local state written) both when the attacker copies the victim's `enc_dk_recovery` (AAD
+/// binds `group_id`) and when the attacker seals a bogus `enc_dk_recovery` under an attacker KEK.
+#[tokio::test]
+async fn d134_blank_machine_forged_fake_pen_reusing_victim_pk_recovery_fails_closed() {
+    use hogman_dag::{
+        DirectorySnapshot, EntryHash, GenesisOp, LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
+        WrapAlg, compute_key_commit, encrypt_directory, encrypt_recovery_dk, sign_device_pop,
+        sign_genesis_freshness_attestation,
+    };
+
+    // Victim's real pen (attacker knows only the victim's public Genesis fields).
+    let victim_fx = D134Fixture::setup("victimpen", "victim", true, true).await;
+    let victim_phrase = victim_fx.dag.rec_bundle.phrase.clone();
+    let victim_pk_recovery = victim_fx.dag.rec_bundle.pk_recovery;
+    let victim_ek_recovery = victim_fx.dag.rec_bundle.ek_recovery.clone();
+    let victim_enc_dk_recovery = victim_fx.dag.rec_bundle.enc_dk_recovery.clone();
+
+    // Helper building a 100% Layer-0 self-consistent forged Genesis reusing victim's public
+    // `pk_recovery` + `ek_recovery` under an attacker's own `pk_owner`, using either a copied
+    // victim `enc_dk_recovery` (wrong group_id AAD) or an attacker-sealed `enc_dk_recovery`
+    // (wrong KEK).
+    let build_forged_genesis = |use_copied_victim_enc_dk: bool| {
+        let attacker_owner_sk = Ed25519SecretKey::generate().unwrap();
+        let attacker_owner_pk = attacker_owner_sk.public_key();
+        let forged_group_id =
+            GenesisOp::deterministic_group_id(&attacker_owner_pk, &victim_pk_recovery);
+        assert_ne!(forged_group_id, victim_fx.group_id);
+
+        let attacker_dev_sk = Ed25519SecretKey::generate().unwrap();
+        let attacker_dev_pk = attacker_dev_sk.public_key();
+        let attacker_dev_kem =
+            HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+        let attacker_dev_ek = attacker_dev_kem.public_key().unwrap();
+        let attacker_dev_pop =
+            sign_device_pop(&attacker_dev_sk, &forged_group_id, &attacker_dev_ek).unwrap();
+
+        let forged_gmk = Gmk::generate().unwrap();
+        let key_commit = compute_key_commit(&forged_group_id, 1, 1, &forged_gmk);
+        let initial_device_wrap = wrap_gmk(
+            &forged_gmk,
+            &attacker_dev_ek,
+            &forged_group_id,
+            1,
+            1,
+            &attacker_dev_pk,
+        )
+        .unwrap();
+        let recovery_wrap = wrap_gmk(
+            &forged_gmk,
+            &victim_ek_recovery,
+            &forged_group_id,
+            1,
+            1,
+            &victim_pk_recovery,
+        )
+        .unwrap();
+
+        let enc_dk_recovery = if use_copied_victim_enc_dk {
+            victim_enc_dk_recovery.clone()
+        } else {
+            let attacker_dummy_kem =
+                HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+            let wrong_kek = [0xAAu8; 32];
+            encrypt_recovery_dk(
+                &wrong_kek,
+                &forged_group_id,
+                1,
+                &victim_pk_recovery,
+                &attacker_dummy_kem,
+            )
+            .unwrap()
+        };
+
+        let mut dir = DirectorySnapshot {
+            pen_name: "Fake Victim Pen".to_owned(),
+            pen_slug: "victimpen".to_owned(),
+            ..DirectorySnapshot::default()
+        };
+        dir.members.insert(
+            attacker_dev_pk,
+            MemberProfile {
+                handle: "victim".to_owned(),
+                device_name: "mac-mini".to_owned(),
+                member_id: Some([0x99u8; MEMBER_ID_LEN]),
+            },
+        );
+        let enc_dir = encrypt_directory(
+            &forged_gmk,
+            &forged_group_id,
+            1,
+            1,
+            1,
+            &attacker_owner_pk,
+            &dir,
+        )
+        .unwrap();
+
+        // Worst-case defense-in-depth fixture: even if a forged Genesis passes Layer-0 signature
+        // verification (reusing victim's pk_recovery + ek_recovery under attacker's pk_owner),
+        // `decrypt_recovery_dk` MUST reject it without the victim's `kek_recovery` + `group_id` AAD!
+        let freshness_attestation = sign_genesis_freshness_attestation(
+            &victim_fx.dag.rec_bundle.sk_recovery,
+            forged_group_id,
+            unix_now_secs() - 60,
+        )
+        .unwrap();
+
+        let entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: forged_group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: attacker_owner_pk,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: attacker_owner_pk,
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: victim_pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: victim_ek_recovery.clone(),
+                enc_dk_recovery,
+                initial_device_pubkey: attacker_dev_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: attacker_dev_ek,
+                initial_device_pop: attacker_dev_pop,
+                initial_device_is_host: true,
+                initial_device_wrap,
+                recovery_wrap,
+                key_commit,
+                directory: enc_dir,
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation,
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&attacker_owner_sk)
+        .unwrap();
+        (forged_group_id, attacker_owner_sk, entry)
+    };
+
+    for (label, use_copied_victim_enc_dk) in [
+        ("copied victim enc_dk_recovery (group_id AAD mismatch)", true),
+        ("attacker-sealed enc_dk_recovery (wrong KEK)", false),
+    ] {
+        let evil_reg = MockRegistry::start().await;
+        let evil_url = evil_reg.public_url().clone();
+        let (forged_group_id, attacker_owner_sk, forged_genesis) =
+            build_forged_genesis(use_copied_victim_enc_dk);
+        let evil_client = RegistryClient::new(evil_url.clone(), true).unwrap();
+        evil_client
+            .create_pen(&attacker_owner_sk, &forged_genesis, &[], None)
+            .await
+            .expect("forged self-consistent Genesis accepted by malicious registry");
+
+        let blank_dir = victim_fx
+            .root
+            .child(if use_copied_victim_enc_dk {
+                "blank-fake-copied"
+            } else {
+                "blank-fake-kek"
+            });
+        std::fs::create_dir_all(&blank_dir).unwrap();
+        let blank_store = ClientStore::open(blank_dir.clone()).unwrap();
+
+        // 1. Normal lookup (with recovery_wrap): MUST fail closed at decrypt_recovery_dk.
+        let err_normal = plan_blank_machine_recovery(
+            &blank_store,
+            evil_url.clone(),
+            &victim_phrase,
+            RecoveryRevocationPolicy::Stolen,
+            Some("victimpen"),
+            true,
+            false,
+        )
+        .await
+        .expect_err("forged fake pen must fail closed on blank-machine planning");
+        assert!(
+            err_normal.to_string().contains("decrypt recovery KEM key")
+                || err_normal.to_string().contains("recovery"),
+            "{label}: unexpected normal error: {err_normal}"
+        );
+
+        // 2. Degraded-bait lookup (`omit_recovery_wrap_on_lookup = true`): MUST still fail closed
+        //    at decrypt_recovery_dk and NEVER fall back to degraded pubkey-only recovery!
+        evil_reg.set_omit_recovery_wrap_on_lookup(true);
+        let err_degraded_bait = plan_blank_machine_recovery(
+            &blank_store,
+            evil_url.clone(),
+            &victim_phrase,
+            RecoveryRevocationPolicy::Stolen,
+            Some("victimpen"),
+            true,
+            false,
+        )
+        .await
+        .expect_err("forged fake pen with omitted lookup wrap must NOT degrade-fallback");
+        assert!(
+            err_degraded_bait
+                .to_string()
+                .contains("decrypt recovery KEM key")
+                || err_degraded_bait.to_string().contains("recovery"),
+            "{label}: unexpected degraded-bait error: {err_degraded_bait}"
+        );
+
+        // Zero entries signed/submitted on malicious registry, zero local state/staged files!
+        let st_after = evil_reg.authority_state(forged_group_id).unwrap();
+        assert_eq!(st_after.head_seq(), 1, "{label}: nothing may be appended");
+        assert_eq!(st_after.owner_epoch(), 1, "{label}: owner_epoch unchanged");
+        assert!(blank_store.list_pens().is_empty());
+        assert!(
+            load_staged_recovery(&blank_dir, &forged_group_id)
+                .unwrap()
+                .is_none()
+        );
+
+        evil_reg.shutdown().await;
+    }
+
+    victim_fx.shutdown().await;
+}

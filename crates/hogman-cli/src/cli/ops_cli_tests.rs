@@ -10,11 +10,11 @@ use url::Url;
 
 use hogman_dag::test_support::{DagFixture, TempStateDir};
 use hogman_dag::{
-    AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey,
-    Ed25519SecretKey, Gmk, GrantId, HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile,
-    PROTOCOL_VERSION, ShareDefinition, SigAlg, SignedDirectorySnapshot, SignedLogEntry,
-    UnsignedLogEntry, WrapAlg, derive_pen_transport_key, sign_acme_root_grant, sign_device_pop,
-    wrap_gmk,
+    AddDeviceOp, AuthorityState, CERT_GRANT_NO_EXPIRY_UNIX, CanonicalCbor, DirectorySnapshot,
+    Ed25519PublicKey, Ed25519SecretKey, Gmk, GrantId, HybridKemKeyPair, IssueCertGrantOp, LogOp,
+    MemberProfile, PROTOCOL_VERSION, ShareDefinition, SigAlg, SignedDirectorySnapshot,
+    SignedLogEntry, UnsignedLogEntry, WrapAlg, derive_pen_transport_key, sign_acme_root_grant,
+    sign_device_pop, wrap_gmk,
 };
 use hogman_test_support::spawn_selective_fault_proxy;
 
@@ -22,9 +22,8 @@ use crate::cli::terminal::ScriptedIo;
 use crate::mock_registry::MockRegistry;
 
 use crate::ops::{
-    AUTO_SERVER_CERT_GRANT_TTL_DAYS, add_share, load_or_init_master_seed, load_verified_pen_gmk,
-    store_device_hybrid_kem, store_owner_kem_keypair, store_owner_secret_key, store_pen_gmk,
-    sync_pen_once, unix_now_secs,
+    add_share, load_or_init_master_seed, load_verified_pen_gmk, store_device_hybrid_kem,
+    store_owner_kem_keypair, store_owner_secret_key, store_pen_gmk, sync_pen_once, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
@@ -197,8 +196,7 @@ impl LivePenFixture {
             dag.directory_seq = owner_rec.directory_seq;
 
             let added = dag.add_device_with_key(dev_sk, is_server);
-            let grant_opt = is_server
-                .then(|| dag.issue_grant(added.pk, AUTO_SERVER_CERT_GRANT_TTL_DAYS * 86_400));
+            let grant_opt = is_server.then(|| dag.issue_grant_no_expiry(added.pk));
             dag.directory.members.insert(
                 added.pk,
                 MemberProfile {
@@ -3323,7 +3321,7 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
 /// D-134 CLI Test 2: Non-TTY, piped-stdout (`is_stdout_tty = false`), and `--json` fail closed
 /// without an explicit mode AND without `--yes` on write; non-TTY `--revoke-none --yes` on an
 /// enrolled machine auto-confirms ONLY unflagged known surviving hosts and NEVER silently issues
-/// a 90-day `CertGrant` to a flagged surviving host.
+/// a `CertGrant` to a flagged surviving host.
 #[tokio::test]
 async fn d134_cli_recover_non_tty_and_piped_stdout_fail_closed_and_skip_flagged_hosts() {
     let fx = LivePenFixture::setup(true).await;
@@ -3331,8 +3329,8 @@ async fn d134_cli_recover_non_tty_and_piped_stdout_fail_closed_and_skip_flagged_
     let owner_hot = open_hot_keychain(&fx.owner_dir).unwrap();
     let owner_vault = open_owner_vault(&fx.owner_dir).unwrap();
 
-    // Thief adds `evil-box` (host) remotely with a fresh 90-day CertGrant + `"phish"` share
-    // WITHOUT syncing owner locally (so `evil-box` has UnknownToLocalState + RecentCurrentEpoch + RecentCertGrant!).
+    // Thief adds `evil-box` (host) remotely with a fresh CertGrant + `"phish"` share
+    // WITHOUT syncing owner locally (so `evil-box` has UnknownToLocalState + RecentCurrentEpoch + UnknownCertGrant!).
     let reg_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
     let mut st = fx.registry.authority_state(fx.group_id).unwrap();
     let cur_gmk = load_verified_pen_gmk(&owner_hot, &st).unwrap();
@@ -3368,7 +3366,7 @@ async fn d134_cli_recover_non_tty_and_piped_stdout_fail_closed_and_skip_flagged_
         .await
         .unwrap();
     let evil_grant_id = GrantId::generate().unwrap();
-    let evil_grant_exp = unix_now_secs() + AUTO_SERVER_CERT_GRANT_TTL_DAYS * 86_400;
+    let evil_grant_exp = CERT_GRANT_NO_EXPIRY_UNIX;
     let evil_grant_entry = sign_owner_entry_at(
         &fx.owner_sk,
         fx.group_id,
@@ -3514,7 +3512,7 @@ async fn d134_cli_recover_non_tty_and_piped_stdout_fail_closed_and_skip_flagged_
     );
 
     // 5. Enrolled non-TTY `--revoke-none --yes`: auto-confirms ONLY unflagged local Genesis host,
-    //    NEVER silently issues a 90-day grant to flagged `evil_pk`, strips `"phish"`, and prints notice!
+    //    NEVER silently issues a grant to flagged `evil_pk`, strips `"phish"`, and prints notice!
     let mut io_exec = ScriptedIo::non_interactive([] as [&str; 0]);
     crate::cli::run_recover_with_io(
         &ctx_text,
@@ -3531,12 +3529,16 @@ async fn d134_cli_recover_non_tty_and_piped_stdout_fail_closed_and_skip_flagged_
     .expect("enrolled non-TTY --revoke-none --yes must succeed");
     let out_text = io_exec.combined_output();
     assert!(
-        out_text.contains("did NOT receive an automatic 90-day CertGrant"),
+        out_text.contains("did NOT receive an automatic CertGrant"),
         "expected skipped flagged host notice:\n{out_text}"
     );
     assert!(
-        out_text.contains("hogman pen renew"),
-        "notice must mention `hogman pen renew`:\n{out_text}"
+        out_text.contains("hogman issue-grant --pen myfarm --server <host>"),
+        "notice must mention `hogman issue-grant --pen myfarm --server <host>`:\n{out_text}"
+    );
+    assert!(
+        !out_text.contains("hogman pen renew") && !out_text.contains("90-day"),
+        "recover output must omit removed `hogman pen renew` and `90-day` wording:\n{out_text}"
     );
 
     let reg_after = fx.registry.authority_state(fx.group_id).unwrap();
@@ -3546,14 +3548,15 @@ async fn d134_cli_recover_non_tty_and_piped_stdout_fail_closed_and_skip_flagged_
     assert!(
         reg_after
             .effective_active_grants()
-            .any(|(_, g)| g.host_pubkey == fx.owner_dev_pk),
-        "unflagged local host must receive fresh 90-day CertGrant"
+            .any(|(_, g)| g.host_pubkey == fx.owner_dev_pk
+                && g.expires_at_unix == CERT_GRANT_NO_EXPIRY_UNIX),
+        "unflagged local host must receive fresh CERT_GRANT_NO_EXPIRY_UNIX CertGrant"
     );
     assert!(
         reg_after
             .effective_active_grants()
             .all(|(_, g)| g.host_pubkey != evil_pk),
-        "flagged surviving host MUST NOT silently receive a 90-day grant in non-TTY"
+        "flagged surviving host MUST NOT silently receive a grant in non-TTY"
     );
     let store_after = ClientStore::open(fx.owner_dir.clone()).unwrap();
     assert!(
@@ -3660,7 +3663,7 @@ async fn d134_cli_recover_interactive_surgical_review_per_device_revoke_none_and
         .unwrap();
 
     let evil_grant_id = GrantId::generate().unwrap();
-    let evil_grant_exp = unix_now_secs() + AUTO_SERVER_CERT_GRANT_TTL_DAYS * 86_400;
+    let evil_grant_exp = CERT_GRANT_NO_EXPIRY_UNIX;
     let evil_grant_entry = sign_owner_entry_at(
         &fx.owner_sk,
         fx.group_id,
@@ -3741,14 +3744,14 @@ async fn d134_cli_recover_interactive_surgical_review_per_device_revoke_none_and
 
     // --- Part A: Interactive surgical review (per-device flagged prompts + separate Step B + hogman kick) ---
     // Sorted order: [1] owner-box (unflagged local), [2] alice (RecentCurrentEpoch),
-    // [3] evil-cli (UnknownToLocalState + RecentCurrentEpoch), [4] evil-srv (Unknown + Recent + RecentCertGrant).
+    // [3] evil-cli (UnknownToLocalState + RecentCurrentEpoch), [4] evil-srv (Unknown + Recent + UnknownCertGrant).
     let mut io_a = ScriptedIo::interactive([
         "k\n",      // Step A: keep alice
         "\n",       // Step A: Enter -> default REVOKE evil-cli!
         "k\n",      // Step A: keep evil-srv (will decline its grant in Step B!)
         "\n",       // Step A: known device picker -> none
-        "\n",       // Step B: owner-box (unflagged host [Y/n]) -> confirm 90d grant!
-        "\n",       // Step B: evil-srv (flagged host [y/N]) -> default N (decline 90d grant)!
+        "\n",       // Step B: owner-box (unflagged host [Y/n]) -> confirm grant!
+        "\n",       // Step B: evil-srv (flagged host [y/N]) -> default N (decline grant)!
         "myfarm\n", // Final pen-slug confirmation
     ]);
     crate::cli::run_recover_with_io(
@@ -3773,14 +3776,28 @@ async fn d134_cli_recover_interactive_surgical_review_per_device_revoke_none_and
     assert!(prompts_a.contains(&crate::ops::format_device_fingerprint(&evil_cli_pk)));
     assert!(prompts_a.contains(&crate::ops::format_device_fingerprint(&evil_host_pk)));
     assert!(prompts_a.contains("unknown_to_local_state"));
-    assert!(prompts_a.contains("recent_cert_grant"));
     assert!(
-        prompts_a.contains("Step B — Surviving host 90-day HTTPS CertGrant"),
+        prompts_a.contains("unknown_cert_grant (new cert grant since last sync)"),
+        "interactive review must display UnknownCertGrant cleanly:\n{prompts_a}"
+    );
+    assert!(
+        prompts_a.contains("Step B — Surviving host HTTPS CertGrant"),
         "Step B must be a separate surviving-host prompt:\n{prompts_a}"
+    );
+    assert!(
+        prompts_a.contains("hogman issue-grant --pen myfarm --server <host>"),
+        "Step B must point declined hosts to `hogman issue-grant --pen myfarm --server <host>`:\n{prompts_a}"
+    );
+    assert!(
+        !prompts_a.contains("hogman pen renew")
+            && !prompts_a.contains("90-day")
+            && !outputs_a.contains("hogman pen renew")
+            && !outputs_a.contains("90-day"),
+        "recover prompts and outputs must omit `hogman pen renew` and `90-day` wording:\n{prompts_a}\n---\n{outputs_a}"
     );
     // Step B must NOT prompt for client `alice`!
     let step_b_idx = prompts_a
-        .find("Step B — Surviving host 90-day HTTPS CertGrant")
+        .find("Step B — Surviving host HTTPS CertGrant")
         .unwrap();
     let final_preview_idx = prompts_a.find("Recovery preview for pen 'myfarm'").unwrap();
     let step_b_section = &prompts_a[step_b_idx..final_preview_idx];
@@ -3860,7 +3877,7 @@ async fn d134_cli_recover_interactive_surgical_review_per_device_revoke_none_and
     let mut io_b_ok = ScriptedIo::interactive([
         "\n",            // Known device picker -> none
         "REVOKE NONE\n", // Explicit Revoke none confirmation!
-        "y\n",           // Step B: owner-box (RecentCertGrant from Part A -> [y/N]) -> confirm!
+        "y\n",           // Step B: owner-box (unflagged host [Y/n]) -> confirm!
         "n\n",           // Step B: evil-srv (unflagged host [Y/n]) -> decline!
         "myfarm\n",      // Final pen-slug confirmation
     ]);

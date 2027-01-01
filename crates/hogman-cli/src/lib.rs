@@ -152,11 +152,30 @@ pub fn run_entrypoint() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let exit_code = rt.block_on(Box::pin(async_entrypoint(raw_args)));
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    let _ = std::io::Write::flush(&mut std::io::stderr());
-    rt.shutdown_timeout(std::time::Duration::from_millis(200));
-    exit_code
+    // Run `rt.block_on` on a dedicated 8 MiB thread rather than the OS main thread
+    // (which defaults to 1 MiB on Windows, where deeply nested async CLI futures can overflow).
+    match std::thread::Builder::new()
+        .name("hogman-main".to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let exit_code = rt.block_on(Box::pin(async_entrypoint(raw_args)));
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+            rt.shutdown_timeout(std::time::Duration::from_millis(200));
+            exit_code
+        }) {
+        Ok(handle) => match handle.join() {
+            Ok(code) => code,
+            Err(_) => {
+                eprintln!("Error: hogman main thread panicked");
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            eprintln!("{}", format_safe_stderr_error(&err));
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn print_cli_error(err: &anyhow::Error) {

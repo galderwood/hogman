@@ -11,9 +11,10 @@
 
 use hogman_dag::test_support::DagFixture;
 use hogman_dag::{
-    AcmeGrantCheck, AuthorityState, DagError, Ed25519SecretKey, EmitCheckpointOp, EntryHash,
-    GROUP_ID_DOMAIN, GenesisOp, GrantId, GroupId, KeyRotationProof, LogOp, PROTOCOL_VERSION,
-    SigAlg, StrictV2Verifier, UnsignedLogEntry, WrapAlg, acme_recovery_rotate_payload,
+    AcmeGrantCheck, AuthorityState, CERT_GRANT_NO_EXPIRY_UNIX, CanonicalCbor, CertGrant,
+    CheckpointBlob, DagError, Ed25519SecretKey, EmitCheckpointOp, EntryHash, GROUP_ID_DOMAIN,
+    GenesisOp, GrantId, GroupId, KeyRotationProof, LogOp, PROTOCOL_VERSION, SigAlg,
+    StrictV2Verifier, UnsignedLogEntry, WrapAlg, acme_recovery_rotate_payload,
     acme_root_grant_payload, sign_acme_recovery_rotate, sign_acme_root_grant,
     verify_acme_recovery_rotate, verify_acme_root_grant,
 };
@@ -373,16 +374,29 @@ fn swinherd_4324_4_interleaved_rotation_chain_genesis_anchored_proof_and_expiry(
         )
         .expect("interleaved 3-rotation proof bundle must verify");
 
-    // Expiry enforcement at both AuthorityState and AcmeGrantProofBundle layers!
+    // D-135 Design A: wall-clock grant expiry is NOT enforced at AuthorityState or
+    // AcmeGrantProofBundle layers (grants last until revoked), while non-positive timestamps and
+    // tampered expires_at_unix MUST still fail closed!
+    root_bundle
+        .verify_unpinned_no_rollback_protection(
+            &pen.group_id,
+            &root_gid,
+            &host.pk,
+            Some(TEST_EXPIRY_UNIX),
+        )
+        .expect("D-135: active non-revoked grant must remain valid at/past nominal expires_at_unix");
+    let mut tampered_bundle = root_bundle.clone();
+    tampered_bundle.expires_at_unix = CERT_GRANT_NO_EXPIRY_UNIX;
     assert!(
-        root_bundle
+        tampered_bundle
             .verify_unpinned_no_rollback_protection(
                 &pen.group_id,
                 &root_gid,
                 &host.pk,
                 Some(TEST_EXPIRY_UNIX),
             )
-            .is_err()
+            .is_err(),
+        "D-135: swapping expires_at_unix without re-signing ns1_grant_sig MUST fail closed"
     );
     let check = AcmeGrantCheck {
         group_id: pen.group_id,
@@ -394,11 +408,9 @@ fn swinherd_4324_4_interleaved_rotation_chain_genesis_anchored_proof_and_expiry(
     pen.state
         .verify_acme_grant_at(&check, TEST_EXPIRY_UNIX - 1)
         .unwrap();
-    assert!(
-        pen.state
-            .verify_acme_grant_at(&check, TEST_EXPIRY_UNIX)
-            .is_err()
-    );
+    pen.state
+        .verify_acme_grant_at(&check, TEST_EXPIRY_UNIX)
+        .expect("D-135: verify_acme_grant_at must accept active non-revoked legacy grant past nominal expiry");
 
     // Forged proof bundle with attacker's own Genesis keys cannot verify against real group_id!
     let mut attacker_pen = DagFixture::new_pen("attackerpen");
@@ -589,5 +601,254 @@ fn swinherd_4324_low_entry_hash_set_stays_consistent_across_compaction_and_rotat
     for _ in 0..5 {
         let _ = pen.add_device(true);
         pen.state.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn d135_cert_grant_no_expiry_sentinel_legacy_past_expiry_revocations_and_tamper_guards() {
+    assert_eq!(CERT_GRANT_NO_EXPIRY_UNIX, 253_402_300_799);
+
+    let mut pen = DagFixture::new_pen("acme");
+    let genesis = pen.genesis_entry().clone();
+    let genesis_hash = pen.genesis_hash();
+    let o1_pk = pen.owner_pk;
+    let now_unix: i64 = 1_900_000_000;
+    let legacy_past_exp: i64 = 1_700_000_000; // Strictly > 0 and strictly < now_unix.
+
+    // 1. CERT_GRANT_NO_EXPIRY_UNIX passes IssueCertGrantOp CBOR round-trip, apply_entry,
+    //    CheckpointBlob cold-start hydration, verify_acme_grant_at, and verify_pinned.
+    let h_sentinel = pen.add_device(true);
+    let gid_sentinel = GrantId([0xA1; 16]);
+    let sentinel_entry =
+        pen.build_issue_grant_entry(&pen.owner_sk, h_sentinel.pk, gid_sentinel, CERT_GRANT_NO_EXPIRY_UNIX);
+    let sentinel_cbor = sentinel_entry.to_canonical_cbor().unwrap();
+    let decoded_sentinel = hogman_dag::SignedLogEntry::from_canonical_cbor(&sentinel_cbor).unwrap();
+    assert_eq!(decoded_sentinel, sentinel_entry);
+    pen.state.apply_entry(decoded_sentinel, None).unwrap();
+
+    let check_sentinel = AcmeGrantCheck {
+        group_id: pen.group_id,
+        bound_pen_slug: "acme",
+        share_label: "web--acme",
+        grant_id: gid_sentinel,
+        host_pubkey: h_sentinel.pk,
+    };
+    let g_ref = pen.state.verify_acme_grant_at(&check_sentinel, now_unix).unwrap();
+    assert_eq!(g_ref.expires_at_unix, CERT_GRANT_NO_EXPIRY_UNIX);
+
+    let sentinel_bundle = pen.state.acme_grant_proof_bundle(&gid_sentinel).unwrap();
+    assert_eq!(sentinel_bundle.expires_at_unix, CERT_GRANT_NO_EXPIRY_UNIX);
+    sentinel_bundle
+        .verify_pinned(&pen.group_id, &gid_sentinel, &h_sentinel.pk, now_unix, 1, 1)
+        .expect("CERT_GRANT_NO_EXPIRY_UNIX bundle must verify via verify_pinned");
+
+    let (cp_entry, cp_blob) = pen.emit_checkpoint();
+    let cp_bytes = cp_blob.to_canonical_cbor().unwrap();
+    let decoded_cp = CheckpointBlob::from_canonical_cbor(&cp_bytes).unwrap();
+    let cold = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&cp_entry),
+        Some(&decoded_cp),
+        &genesis_hash,
+        &o1_pk,
+        1,
+        &[],
+    )
+    .expect("cold-start checkpoint with CERT_GRANT_NO_EXPIRY_UNIX must succeed");
+    cold.verify_acme_grant_at(&check_sentinel, now_unix)
+        .expect("cold-start hydrated CERT_GRANT_NO_EXPIRY_UNIX grant must verify");
+
+    // 2. Legacy past-expiry grant (expires_at_unix > 0 and < now_unix) STILL passes when active
+    //    and non-revoked, AND tampering expires_at_unix in AcmeGrantProofBundle fails closed!
+    let h_revoke_grant = pen.add_device(true);
+    let h_demote = pen.add_device(true);
+    let h_kick = pen.add_device(true);
+    let h_rotate = pen.add_device(true);
+
+    let gid_revoke = GrantId([0xB1; 16]);
+    let gid_demote = GrantId([0xB2; 16]);
+    let gid_kick = GrantId([0xB3; 16]);
+    let gid_rotate = GrantId([0xB4; 16]);
+
+    for (pk, gid) in [
+        (h_revoke_grant.pk, gid_revoke),
+        (h_demote.pk, gid_demote),
+        (h_kick.pk, gid_kick),
+        (h_rotate.pk, gid_rotate),
+    ] {
+        pen.issue_grant_with_id(pk, gid, legacy_past_exp);
+    }
+
+    let group_id = pen.group_id;
+    let check_for = |gid: GrantId, pk: hogman_dag::Ed25519PublicKey| AcmeGrantCheck {
+        group_id,
+        bound_pen_slug: "acme",
+        share_label: "app--acme",
+        grant_id: gid,
+        host_pubkey: pk,
+    };
+
+    pen.state
+        .verify_acme_grant_at(&check_for(gid_revoke, h_revoke_grant.pk), now_unix)
+        .expect("active non-revoked legacy past-expiry grant must pass verify_acme_grant_at");
+    let legacy_bundle = pen.state.acme_grant_proof_bundle(&gid_revoke).unwrap();
+    assert_eq!(legacy_bundle.expires_at_unix, legacy_past_exp);
+    legacy_bundle
+        .verify_pinned(&pen.group_id, &gid_revoke, &h_revoke_grant.pk, now_unix, 1, 1)
+        .expect("active non-revoked legacy past-expiry bundle must pass verify_pinned");
+
+    // Tampering expires_at_unix (swapping legacy finite timestamp to CERT_GRANT_NO_EXPIRY_UNIX
+    // without re-signing ns1_grant_sig) MUST fail closed!
+    let mut tampered_bundle = legacy_bundle.clone();
+    tampered_bundle.expires_at_unix = CERT_GRANT_NO_EXPIRY_UNIX;
+    assert!(
+        tampered_bundle
+            .verify_pinned(&pen.group_id, &gid_revoke, &h_revoke_grant.pk, now_unix, 1, 1)
+            .is_err(),
+        "tampering expires_at_unix to CERT_GRANT_NO_EXPIRY_UNIX without re-signing MUST fail closed"
+    );
+
+    // 3. Every explicit revocation / lifecycle path IMMEDIATELY invalidates the legacy grant:
+    // (a) RevokeGrant
+    pen.revoke_grant(gid_revoke);
+    assert!(
+        pen.state
+            .verify_acme_grant_at(&check_for(gid_revoke, h_revoke_grant.pk), now_unix)
+            .is_err(),
+        "RevokeGrant must immediately invalidate legacy grant"
+    );
+    assert!(pen.state.acme_grant_proof_bundle(&gid_revoke).is_err());
+
+    // (b) SetDeviceHost(false)
+    pen.set_device_host(h_demote.pk, false);
+    assert!(
+        pen.state
+            .verify_acme_grant_at(&check_for(gid_demote, h_demote.pk), now_unix)
+            .is_err(),
+        "SetDeviceHost(false) must immediately invalidate legacy grant"
+    );
+    assert!(pen.state.acme_grant_proof_bundle(&gid_demote).is_err());
+
+    // (c) RevokeDevice
+    pen.revoke_device(h_kick.pk);
+    assert!(
+        pen.state
+            .verify_acme_grant_at(&check_for(gid_kick, h_kick.pk), now_unix)
+            .is_err(),
+        "RevokeDevice must immediately invalidate legacy grant"
+    );
+    assert!(pen.state.acme_grant_proof_bundle(&gid_kick).is_err());
+
+    // (d) DeletePen blocks immediately, CancelDelete restores until revoked
+    let del_entry = pen.sign_owner_op(
+        None,
+        LogOp::DeletePen(hogman_dag::DeletePenOp {
+            requested_at_unix: now_unix as u64,
+        }),
+    );
+    let del_seq = del_entry.body.seq;
+    pen.state.apply_entry(del_entry, None).unwrap();
+    assert!(matches!(
+        pen.state
+            .verify_acme_grant_at(&check_for(gid_rotate, h_rotate.pk), now_unix),
+        Err(DagError::PenPendingDelete { .. })
+    ));
+    assert!(matches!(
+        pen.state.acme_grant_proof_bundle(&gid_rotate),
+        Err(DagError::PenPendingDelete { .. })
+    ));
+    let cancel_entry = pen.sign_owner_op(
+        None,
+        LogOp::CancelDelete(hogman_dag::CancelDeleteOp {
+            delete_seq: del_seq,
+        }),
+    );
+    pen.state.apply_entry(cancel_entry, None).unwrap();
+    pen.state
+        .verify_acme_grant_at(&check_for(gid_rotate, h_rotate.pk), now_unix)
+        .expect("CancelDelete restores unrevoked grant");
+
+    // (e) RotateOwner permanently invalidates all old-epoch grants and pins out old bundles
+    let pre_rot_bundle = pen.state.acme_grant_proof_bundle(&gid_rotate).unwrap();
+    let o2_sk = Ed25519SecretKey::generate().unwrap();
+    pen.rotate_owner(o2_sk);
+    assert!(
+        pen.state
+            .verify_acme_grant_at(&check_for(gid_rotate, h_rotate.pk), now_unix)
+            .is_err(),
+        "RotateOwner must immediately invalidate all prior-epoch grants"
+    );
+    assert!(pen.state.acme_grant_proof_bundle(&gid_rotate).is_err());
+    assert!(matches!(
+        pre_rot_bundle.verify_pinned(&pen.group_id, &gid_rotate, &h_rotate.pk, now_unix, 2, 1),
+        Err(DagError::RollbackRejected(_))
+    ));
+
+    // 4. expires_at_unix <= 0 MUST still fail closed across decode, apply, verify_acme_root_grant,
+    //    and AcmeGrantProofBundle::verify_pinned!
+    for bad_exp in [0i64, -1i64, i64::MIN] {
+        let bad_entry =
+            pen.build_issue_grant_entry(&pen.owner_sk, h_rotate.pk, GrantId([0xEE; 16]), bad_exp);
+        let bad_cbor = bad_entry.to_canonical_cbor().unwrap();
+        assert!(
+            hogman_dag::SignedLogEntry::from_canonical_cbor(&bad_cbor).is_err(),
+            "IssueCertGrant CBOR decode must reject expires_at_unix={bad_exp}"
+        );
+        assert!(
+            pen.state.apply_entry(bad_entry, None).is_err(),
+            "apply_issue_cert_grant must reject expires_at_unix={bad_exp}"
+        );
+
+        let bad_grant = CertGrant {
+            grant_id: GrantId([0xEF; 16]),
+            host_pubkey: h_rotate.pk,
+            issuer_pubkey: pen.owner_pk,
+            owner_epoch: pen.state.owner_epoch(),
+            ns1_grant_sig: sign_acme_root_grant(
+                &pen.owner_sk,
+                &pen.group_id,
+                pen.state.owner_epoch(),
+                &GrantId([0xEF; 16]),
+                &h_rotate.pk,
+                bad_exp,
+            ),
+            expires_at_unix: bad_exp,
+        };
+        let bad_grant_cbor = bad_grant.to_canonical_cbor().unwrap();
+        assert!(
+            CertGrant::from_canonical_cbor(&bad_grant_cbor).is_err(),
+            "CertGrant CBOR decode must reject expires_at_unix={bad_exp}"
+        );
+        assert!(
+            verify_acme_root_grant(
+                &pen.owner_pk,
+                &pen.group_id,
+                pen.state.owner_epoch(),
+                &bad_grant.grant_id,
+                &bad_grant.host_pubkey,
+                bad_exp,
+                &bad_grant.ns1_grant_sig,
+            )
+            .is_err(),
+            "verify_acme_root_grant must reject expires_at_unix={bad_exp}"
+        );
+
+        let mut bad_bundle = sentinel_bundle.clone();
+        bad_bundle.expires_at_unix = bad_exp;
+        bad_bundle.grant_sig = sign_acme_root_grant(
+            &pen.owner_sk,
+            &pen.group_id,
+            pen.state.owner_epoch(),
+            &gid_sentinel,
+            &h_sentinel.pk,
+            bad_exp,
+        );
+        let bundle_err = bad_bundle
+            .verify_pinned(&pen.group_id, &gid_sentinel, &h_sentinel.pk, now_unix, 1, 1)
+            .expect_err("AcmeGrantProofBundle::verify_pinned must reject non-positive expires_at_unix");
+        assert!(
+            matches!(bundle_err, DagError::Unauthorized(ref msg) if msg.contains("ACME grant expires_at_unix must be positive")),
+            "AcmeGrantProofBundle::verify_pinned must fail at <= 0 guard for expires_at_unix={bad_exp}, got: {bundle_err:?}"
+        );
     }
 }

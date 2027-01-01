@@ -984,38 +984,32 @@ pub async fn publish_host_share(
         }
     };
 
-    // Fail fast on expired/missing HTTPS CertGrant (`v0.2.15` §3.3 / `RT-6`) BEFORE writing
-    // `shares.json` or waiting on ACME. Offline freshly initialized pens (no grants yet) remain
-    // allowed for offline staging, while any online host or any host with an expired grant fails
-    // closed with exact remediation.
+    // Fail fast on missing HTTPS CertGrant BEFORE writing `shares.json` or waiting on ACME.
+    // Offline freshly initialized pens (no grants yet) remain allowed for offline staging, while
+    // any online host lacking an active grant fails closed with exact remediation.
     if share_kind.requires_cert_grant() {
-        let now_unix = super::unix_now_secs();
         let has_active_grant =
-            super::active_cert_grant_expiry_for_scope(&state, &rec.device_pubkey, now_unix)
-                .is_some();
-        let has_expired_grant_for_host = state
-            .active_grants()
-            .values()
-            .any(|g| g.host_pubkey == rec.device_pubkey && g.expires_at_unix <= now_unix);
-        if !has_active_grant && (!req.offline || has_expired_grant_for_host) {
+            super::has_active_cert_grant_for_scope(&state, &rec.device_pubkey);
+        if !has_active_grant && !req.offline {
             let is_owner = open_owner_vault_readonly(store.root_dir())
                 .inspect_owner_state(rec.group_id)
                 .ok()
                 .and_then(|info| info.matches_active_owner(&state.pk_owner()).ok())
                 .unwrap_or(false);
+            let host_selector = rec.device_pubkey.to_hex();
             let owner_action = if is_owner {
                 format!(
-                    "Renew the host certificate grant by running:\n  hogman pen renew --pen {}",
+                    "Issue a host certificate grant by running:\n  hogman issue-grant --pen {} --server {host_selector}",
                     rec.pen_slug
                 )
             } else {
                 format!(
-                    "Ask the pen owner to renew the host certificate grant by running:\n  hogman pen renew --pen {}",
+                    "Ask the pen owner to issue a host certificate grant by running:\n  hogman issue-grant --pen {} --server {host_selector}",
                     rec.pen_slug
                 )
             };
             bail!(
-                "this device's initial HTTPS certificate grant in pen '{}' expired unused.\n{owner_action}\n(TCP/UDP listeners via 'hogman listen' do not require a certificate grant.)",
+                "this device does not have an active HTTPS certificate grant in pen '{}'.\n{owner_action}\n(TCP/UDP listeners via 'hogman listen' do not require a certificate grant.)",
                 rec.pen_slug
             );
         }

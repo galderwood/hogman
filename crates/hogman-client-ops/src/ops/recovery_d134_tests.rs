@@ -2,7 +2,7 @@
 //! - Zero-downtime surgical `hogman pen recover` (`--revoke`, `--revoke-none`, confirmed vs
 //!   unconfirmed surviving hosts, immediate local host shares republish)
 //! - All 5+1 risk signals (`UnknownToLocalState`, `RecentCurrentEpoch`,
-//!   `CompactedAdmissionUnknown`, `RecentCertGrant`, `BlankMachineNoBaseline`,
+//!   `CompactedAdmissionUnknown`, `UnknownCertGrant`, `BlankMachineNoBaseline`,
 //!   `DegradedDirectoryUnavailable`) including `EmitCheckpoint` compaction evasion
 //! - Blank-machine 24-word recovery (surgical + `--stolen`, strict owner-only handle/member_id
 //!   inheritance, Phase-B 0-survivor fix, `--client-only`)
@@ -20,16 +20,16 @@ use url::Url;
 
 use hogman_dag::test_support::{DagFixture, TempStateDir};
 use hogman_dag::{
-    CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, Gmk, GrantId, GroupId, HybridKemKeyPair,
-    MEMBER_ID_LEN, MemberProfile, RecoveryPhrase, ShareDefinition, SignedDirectorySnapshot,
-    derive_pen_transport_key, wrap_gmk,
+    CERT_GRANT_NO_EXPIRY_UNIX, CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, Gmk, GrantId,
+    GroupId, HybridKemKeyPair, MEMBER_ID_LEN, MemberProfile, RecoveryPhrase, ShareDefinition,
+    SignedDirectorySnapshot, derive_pen_transport_key, wrap_gmk,
 };
 
 use crate::mock_registry::MockRegistry;
 use crate::ops::{
-    AUTO_SERVER_CERT_GRANT_TTL_DAYS, BlankMachineEnrollConfig, LOCAL_SHARES_FILE_VERSION,
-    LocalShareKind, LocalShareSpec, LocalSharesFile, RecoveryDeviceRiskFlag,
-    RecoveryExecuteOptions, RecoveryRevocationPolicy, default_shares_file_path, execute_recover_rotate_owner_phase1_only,
+    BlankMachineEnrollConfig, LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec,
+    LocalSharesFile, RecoveryDeviceRiskFlag, RecoveryExecuteOptions, RecoveryRevocationPolicy,
+    default_shares_file_path, execute_recover_rotate_owner_phase1_only,
     execute_recover_rotate_owner_with_options, format_device_fingerprint, load_or_init_master_seed,
     load_owner_secret_key, load_staged_recovery, load_verified_pen_gmk, plan_blank_machine_recovery,
     plan_recover_rotate_owner_with_options, resume_staged_recovery, save_local_shares_file,
@@ -149,7 +149,11 @@ impl D134Fixture {
         );
 
         let grant_id = if let Some(ttl) = grant_ttl_secs {
-            let (gid, grant_entry) = self.dag.issue_grant(added.pk, ttl);
+            let (gid, grant_entry) = if ttl == CERT_GRANT_NO_EXPIRY_UNIX {
+                self.dag.issue_grant_no_expiry(added.pk)
+            } else {
+                self.dag.issue_grant(added.pk, ttl)
+            };
             client
                 .append_entry(&self.dag.owner_sk, &self.group_id, &grant_entry, None, &[])
                 .await
@@ -162,8 +166,26 @@ impl D134Fixture {
         (added.pk, grant_id)
     }
 
-    async fn issue_owner_device_grant(&mut self, ttl_secs: i64) -> GrantId {
-        let (gid, grant_entry) = self.dag.issue_grant(self.dag.initial_device_pk, ttl_secs);
+    async fn promote_device_to_host_with_grant_on_registry(
+        &mut self,
+        pk: Ed25519PublicKey,
+    ) -> GrantId {
+        let client = RegistryClient::new(self.reg_url.clone(), true).unwrap();
+        let set_host = self.dag.set_device_host(pk, true);
+        client
+            .append_entry(&self.dag.owner_sk, &self.group_id, &set_host, None, &[])
+            .await
+            .unwrap();
+        let (gid, grant_entry) = self.dag.issue_grant_no_expiry(pk);
+        client
+            .append_entry(&self.dag.owner_sk, &self.group_id, &grant_entry, None, &[])
+            .await
+            .unwrap();
+        gid
+    }
+
+    async fn issue_owner_device_grant(&mut self) -> GrantId {
+        let (gid, grant_entry) = self.dag.issue_grant_no_expiry(self.dag.initial_device_pk);
         let client = RegistryClient::new(self.reg_url.clone(), true).unwrap();
         client
             .append_entry(&self.dag.owner_sk, &self.group_id, &grant_entry, None, &[])
@@ -272,9 +294,7 @@ async fn d134_surgical_zero_downtime_reissues_confirmed_hosts_strips_unconfirmed
 {
     let mut fx = D134Fixture::setup("surgfarm", "owner", true, true).await;
     let owner_dev_pk = fx.dag.initial_device_pk;
-    let _owner_old_grant = fx
-        .issue_owner_device_grant(AUTO_SERVER_CERT_GRANT_TTL_DAYS * 86_400)
-        .await;
+    let _owner_old_grant = fx.issue_owner_device_grant().await;
 
     let (lost_laptop_pk, _) = fx
         .add_device_on_registry("owner", "lost-laptop", false, Some([0x11; 16]), None)
@@ -498,21 +518,31 @@ async fn d134_surgical_zero_downtime_reissues_confirmed_hosts_strips_unconfirmed
 async fn d134_all_risk_signals_and_emit_checkpoint_compaction_evasion() {
     let mut fx = D134Fixture::setup("riskfarm", "owner", true, true).await;
 
-    // Known host added and synced BEFORE theft with an older grant expiring in 30 days (not recent!).
+    // Known host added and synced BEFORE theft with CERT_GRANT_NO_EXPIRY_UNIX (must NOT trigger
+    // UnknownCertGrant false positives!).
     let (known_host_pk, _) = fx
         .add_device_on_registry(
             "ops",
             "known-srv",
             true,
             Some([0x22; 16]),
-            Some(30 * 86_400),
+            Some(CERT_GRANT_NO_EXPIRY_UNIX),
         )
+        .await;
+    // Known client added and synced BEFORE theft (is_host=false, no grant) that the thief will
+    // later promote via SetDeviceHost(true) + IssueCertGrant (M11 attack!).
+    let (promoted_client_pk, _) = fx
+        .add_device_on_registry("ops", "known-laptop", false, Some([0x22; 16]), None)
         .await;
     fx.publish_current_directory().await;
     fx.sync_local_owner_record_to_dag();
 
-    // Now thief (holding stolen sk_owner) adds BOTH an evil client AND an evil host with a
-    // fresh 90-day CertGrant remotely (without syncing local owner_dir!).
+    // Now thief (holding stolen sk_owner) promotes the already-known synced client to a host with
+    // a new CertGrant AND adds both an evil client and an evil host with CERT_GRANT_NO_EXPIRY_UNIX
+    // remotely (without syncing local owner_dir!).
+    let _promoted_grant = fx
+        .promote_device_to_host_with_grant_on_registry(promoted_client_pk)
+        .await;
     let (evil_client_pk, _) = fx
         .add_device_on_registry("evil", "evil-client", false, Some([0x33; 16]), None)
         .await;
@@ -522,7 +552,7 @@ async fn d134_all_risk_signals_and_emit_checkpoint_compaction_evasion() {
             "evil-host",
             true,
             Some([0x33; 16]),
-            Some(AUTO_SERVER_CERT_GRANT_TTL_DAYS * 86_400),
+            Some(CERT_GRANT_NO_EXPIRY_UNIX),
         )
         .await;
     fx.publish_current_directory().await;
@@ -555,7 +585,9 @@ async fn d134_all_risk_signals_and_emit_checkpoint_compaction_evasion() {
             .unwrap()
     };
 
+    // Known host with CERT_GRANT_NO_EXPIRY_UNIX produces ZERO UnknownCertGrant false positives!
     let known_sum = find(known_host_pk);
+    assert!(known_sum.has_active_cert_grant);
     assert!(
         !known_sum
             .risk_flags
@@ -564,8 +596,8 @@ async fn d134_all_risk_signals_and_emit_checkpoint_compaction_evasion() {
     assert!(
         !known_sum
             .risk_flags
-            .contains(&RecoveryDeviceRiskFlag::RecentCertGrant),
-        "30-day remaining grant must NOT trigger RecentCertGrant (> 83d)"
+            .contains(&RecoveryDeviceRiskFlag::UnknownCertGrant),
+        "known host with CERT_GRANT_NO_EXPIRY_UNIX already in pre-sync baseline must NOT trigger UnknownCertGrant"
     );
     assert!(
         known_sum
@@ -574,8 +606,31 @@ async fn d134_all_risk_signals_and_emit_checkpoint_compaction_evasion() {
     );
     assert!(!known_sum.default_revoke);
 
+    // M11: Already-known synced device promoted by thief via SetDeviceHost(true) + IssueCertGrant
+    // MUST trigger UnknownCertGrant with default_revoke = true even though UnknownToLocalState is false!
+    let promoted_sum = find(promoted_client_pk);
+    assert!(promoted_sum.is_host);
+    assert!(promoted_sum.has_active_cert_grant);
+    assert!(
+        !promoted_sum
+            .risk_flags
+            .contains(&RecoveryDeviceRiskFlag::UnknownToLocalState),
+        "promoted device was already in pre-sync local state"
+    );
+    assert!(
+        promoted_sum
+            .risk_flags
+            .contains(&RecoveryDeviceRiskFlag::UnknownCertGrant),
+        "thief-issued CertGrant on already-known device MUST trigger UnknownCertGrant"
+    );
+    assert!(
+        promoted_sum.default_revoke,
+        "UnknownCertGrant MUST set default_revoke = true (M11)"
+    );
+
     let ec_sum = find(evil_client_pk);
     assert!(!ec_sum.is_host);
+    assert!(!ec_sum.has_active_cert_grant);
     assert!(
         ec_sum
             .risk_flags
@@ -590,6 +645,7 @@ async fn d134_all_risk_signals_and_emit_checkpoint_compaction_evasion() {
 
     let eh_sum = find(evil_host_pk);
     assert!(eh_sum.is_host);
+    assert!(eh_sum.has_active_cert_grant);
     assert!(
         eh_sum
             .risk_flags
@@ -603,14 +659,14 @@ async fn d134_all_risk_signals_and_emit_checkpoint_compaction_evasion() {
     assert!(
         eh_sum
             .risk_flags
-            .contains(&RecoveryDeviceRiskFlag::RecentCertGrant)
+            .contains(&RecoveryDeviceRiskFlag::UnknownCertGrant)
     );
     assert!(eh_sum.default_revoke);
 
-    // 2. Thief runs EmitCheckpoint to compact away AddDevice entries!
+    // 2. Thief runs EmitCheckpoint to compact away AddDevice / SetDeviceHost entries!
     //    (a) BEFORE victim syncs: enrolled recovery MUST NOT be blocked by thief's EmitCheckpoint
-    //        compaction jump, and BOTH UnknownToLocalState + CompactedAdmissionUnknown +
-    //        RecentCertGrant MUST fire!
+    //        compaction jump, UnknownCertGrant MUST survive compaction for BOTH promoted_client_pk
+    //        and evil_host_pk, AND known_host_pk STILL produces zero UnknownCertGrant false positives!
     fx.emit_checkpoint_on_registry().await;
 
     let plan2 = plan_recover_rotate_owner_with_options(
@@ -627,6 +683,33 @@ async fn d134_all_risk_signals_and_emit_checkpoint_compaction_evasion() {
     )
     .await
     .expect("enrolled recovery planning MUST succeed even after thief compacts local pinned head_seq");
+
+    let known_comp = plan2
+        .kept_device_summaries
+        .iter()
+        .find(|d| d.device_pubkey == known_host_pk)
+        .unwrap();
+    assert!(known_comp.has_active_cert_grant);
+    assert!(
+        !known_comp
+            .risk_flags
+            .contains(&RecoveryDeviceRiskFlag::UnknownCertGrant),
+        "known host grant_id preserved across CheckpointBlob must still produce ZERO UnknownCertGrant false positives"
+    );
+
+    let promoted_comp = plan2
+        .kept_device_summaries
+        .iter()
+        .find(|d| d.device_pubkey == promoted_client_pk)
+        .unwrap();
+    assert!(promoted_comp.has_active_cert_grant);
+    assert!(
+        promoted_comp
+            .risk_flags
+            .contains(&RecoveryDeviceRiskFlag::UnknownCertGrant),
+        "M11: UnknownCertGrant on thief-promoted known device MUST survive EmitCheckpoint compaction"
+    );
+    assert!(promoted_comp.default_revoke);
 
     let ec_comp = plan2
         .kept_device_summaries
@@ -666,14 +749,14 @@ async fn d134_all_risk_signals_and_emit_checkpoint_compaction_evasion() {
     assert!(
         eh_comp
             .risk_flags
-            .contains(&RecoveryDeviceRiskFlag::RecentCertGrant),
-        "RecentCertGrant MUST survive EmitCheckpoint compaction"
+            .contains(&RecoveryDeviceRiskFlag::UnknownCertGrant),
+        "UnknownCertGrant MUST survive EmitCheckpoint compaction"
     );
     assert!(eh_comp.default_revoke);
 
     //    (b) Also verify that even if local pre-sync directory already contained evil devices
-    //        (e.g. victim synced before compaction), CompactedAdmissionUnknown + RecentCertGrant
-    //        STILL fire and default_revoke remains true!
+    //        (e.g. victim synced directory before compaction), CompactedAdmissionUnknown +
+    //        UnknownCertGrant STILL fire and default_revoke remains true!
     let mut store_mut = ClientStore::open(fx.owner_dir.clone()).unwrap();
     store_mut
         .mutate_pen_atomic(&fx.group_id, |r| {
@@ -708,12 +791,12 @@ async fn d134_all_risk_signals_and_emit_checkpoint_compaction_evasion() {
     assert!(
         eh_synced
             .risk_flags
-            .contains(&RecoveryDeviceRiskFlag::RecentCertGrant)
+            .contains(&RecoveryDeviceRiskFlag::UnknownCertGrant)
     );
     assert!(eh_synced.default_revoke);
 
     //    (c) And executing RotateOwner after thief's EmitCheckpoint compaction succeeds cleanly
-    //        (unblocked recovery invariant)!
+    //        (unblocked recovery invariant) and re-issues CERT_GRANT_NO_EXPIRY_UNIX!
     let hot = open_hot_keychain(&fx.owner_dir).unwrap();
     let owner = open_owner_vault(&fx.owner_dir).unwrap();
     let rec_out = Box::pin(execute_recover_rotate_owner_with_options(
@@ -723,7 +806,7 @@ async fn d134_all_risk_signals_and_emit_checkpoint_compaction_evasion() {
         &phrase,
         plan2
             .with_policy(RecoveryRevocationPolicy::Surgical {
-                revoked_devices: BTreeSet::from([evil_client_pk, evil_host_pk]),
+                revoked_devices: BTreeSet::from([evil_client_pk, evil_host_pk, promoted_client_pk]),
             })
             .unwrap(),
         RecoveryExecuteOptions {
@@ -737,6 +820,10 @@ async fn d134_all_risk_signals_and_emit_checkpoint_compaction_evasion() {
     assert_eq!(rec_out.new_owner_epoch, 2);
     assert_eq!(rec_out.reissued_grants.len(), 1);
     assert_eq!(rec_out.reissued_grants[0].host_pubkey, known_host_pk);
+    assert_eq!(
+        rec_out.reissued_grants[0].expires_at_unix,
+        CERT_GRANT_NO_EXPIRY_UNIX
+    );
 
     fx.shutdown().await;
 }
@@ -2171,4 +2258,84 @@ async fn d134_blank_machine_forged_fake_pen_reusing_victim_pk_recovery_fails_clo
     }
 
     victim_fx.shutdown().await;
+}
+
+/// Regression test for Signal 4 fail-closed behavior (`#396`/`#398`): when an enrolled machine's
+/// local pre-sync authority log file is missing or deleted, Signal 4 (`UnknownCertGrant`) MUST
+/// fail closed and fire for any active host holding a `CertGrant` instead of silently skipping.
+#[tokio::test]
+async fn d135_missing_local_pre_sync_log_fails_closed_with_unknown_cert_grant() {
+    let mut fx = D134Fixture::setup("missinglog", "owner", true, true).await;
+
+    let (known_host_pk, _) = fx
+        .add_device_on_registry(
+            "ops",
+            "known-srv",
+            true,
+            Some([0x22; 16]),
+            Some(CERT_GRANT_NO_EXPIRY_UNIX),
+        )
+        .await;
+    let (known_client_pk, _) = fx
+        .add_device_on_registry("ops", "known-laptop", false, Some([0x22; 16]), None)
+        .await;
+    fx.publish_current_directory().await;
+    fx.sync_local_owner_record_to_dag();
+
+    let store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let log_path = store.authority_log_path(&fx.group_id);
+    assert!(
+        log_path.exists(),
+        "precondition: synced enrolled machine must have a local authority log file"
+    );
+    std::fs::remove_file(&log_path).expect("delete local pre-sync authority log");
+    assert!(!log_path.exists());
+
+    let phrase = fx.dag.rec_bundle.phrase.clone();
+    let plan = plan_recover_rotate_owner_with_options(
+        &store,
+        "missinglog",
+        &phrase,
+        RecoveryRevocationPolicy::Surgical {
+            revoked_devices: BTreeSet::new(),
+        },
+        None,
+        false,
+        true,
+        false,
+    )
+    .await
+    .expect("enrolled recovery planning must succeed when fetching from registry");
+
+    let host_sum = plan
+        .kept_device_summaries
+        .iter()
+        .find(|d| d.device_pubkey == known_host_pk)
+        .expect("active host must be present in recovery plan");
+    assert!(host_sum.has_active_cert_grant);
+    assert!(
+        host_sum
+            .risk_flags
+            .contains(&RecoveryDeviceRiskFlag::UnknownCertGrant),
+        "Signal 4 must fail closed with UnknownCertGrant when local pre-sync authority log is missing"
+    );
+    assert!(
+        host_sum.default_revoke,
+        "non-local host flagged with UnknownCertGrant must default to revoke"
+    );
+
+    let client_sum = plan
+        .kept_device_summaries
+        .iter()
+        .find(|d| d.device_pubkey == known_client_pk)
+        .expect("active client must be present in recovery plan");
+    assert!(!client_sum.has_active_cert_grant);
+    assert!(
+        !client_sum
+            .risk_flags
+            .contains(&RecoveryDeviceRiskFlag::UnknownCertGrant),
+        "client with no active CertGrant must not receive UnknownCertGrant"
+    );
+
+    fx.shutdown().await;
 }

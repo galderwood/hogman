@@ -201,7 +201,7 @@ async fn find_active_cert_grant_for_scope_handles_expiry_revocation_and_latest_p
     assert_eq!(*rev_rx.borrow(), 0);
 
     let now = 1_750_000_000i64;
-    assert!(acl.find_active_cert_grant(now).await.is_none());
+    assert!(acl.find_active_cert_grant().await.is_none());
 
     let mut expected_rev = 0u64;
 
@@ -212,20 +212,24 @@ async fn find_active_cert_grant_for_scope_handles_expiry_revocation_and_latest_p
     assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
 
     // Issue a RootPen grant for `other_host.pk` -> MUST NOT match `host_pk`.
-    let entry_other = fx.issue_grant_with_id(other_host.pk, GrantId([0x01; 16]), now + 9_999);
+    let entry_other = fx.issue_grant_with_id(
+        other_host.pk,
+        GrantId([0x01; 16]),
+        hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX,
+    );
     acl.apply_log_entry(entry_other, None).await.unwrap();
     expected_rev += 1;
     assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
     assert!(
-        acl.find_active_cert_grant(now).await.is_none(),
+        acl.find_active_cert_grant().await.is_none(),
         "grant belonging to another host must not match"
     );
 
-    // Issue expired, shorter-lived, and longer-lived RootPen grants for `host_pk`.
+    // Issue legacy past-expiry (> 0), finite, and CERT_GRANT_NO_EXPIRY_UNIX grants for `host_pk`.
     for (gid, exp) in [
         (GrantId([0x10; 16]), now - 10),
         (GrantId([0x11; 16]), now + 1_000),
-        (GrantId([0x12; 16]), now + 5_000),
+        (GrantId([0x12; 16]), hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX),
     ] {
         let e = fx.issue_grant_with_id(host_pk, gid, exp);
         acl.apply_log_entry(e, None).await.unwrap();
@@ -233,29 +237,81 @@ async fn find_active_cert_grant_for_scope_handles_expiry_revocation_and_latest_p
         assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
     }
 
-    // Picks grant with largest expires_at_unix (0x12).
+    // Picks deterministic grant with largest (expires_at_unix, grant_id) -> 0x12.
     let best = acl
-        .find_active_cert_grant(now)
+        .find_active_cert_grant()
         .await
         .expect("active RootPen grant");
     assert_eq!(best.grant_id, GrantId([0x12; 16]));
-    assert_eq!(best.expires_at_unix, now + 5_000);
+    assert_eq!(best.expires_at_unix, hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX);
 
-    // Exact boundary (now == expires_at_unix) is expired and returns None.
-    assert!(acl.find_active_cert_grant(now + 5_000).await.is_none());
-
-    // Revoke 0x12 -> falls back to 0x11; at now + 1000 both are unavailable.
+    // Revoke 0x12 -> falls back to 0x11.
     let revoke_g2 = fx.revoke_grant(GrantId([0x12; 16]));
     acl.apply_log_entry(revoke_g2, None).await.unwrap();
     expected_rev += 1;
     assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
 
     let fallback = acl
-        .find_active_cert_grant(now)
+        .find_active_cert_grant()
         .await
         .expect("should fall back to remaining valid RootPen grant");
     assert_eq!(fallback.grant_id, GrantId([0x11; 16]));
-    assert!(acl.find_active_cert_grant(now + 1_000).await.is_none());
+
+    // Revoke 0x11 -> D-135 Design A: legacy past-expiry (> 0) grant 0x10 STILL remains active!
+    let revoke_g1 = fx.revoke_grant(GrantId([0x11; 16]));
+    acl.apply_log_entry(revoke_g1, None).await.unwrap();
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+
+    let legacy_active = acl
+        .find_active_cert_grant()
+        .await
+        .expect("D-135: legacy past-expiry (> 0) grant must remain active until revoked");
+    assert_eq!(legacy_active.grant_id, GrantId([0x10; 16]));
+    assert_eq!(legacy_active.expires_at_unix, now - 10);
+
+    // Revoke 0x10 -> no active grants remain.
+    let revoke_g0 = fx.revoke_grant(GrantId([0x10; 16]));
+    acl.apply_log_entry(revoke_g0, None).await.unwrap();
+    expected_rev += 1;
+    assert_eq!(*rev_rx.borrow_and_update(), expected_rev);
+    assert!(acl.find_active_cert_grant().await.is_none());
+}
+
+#[tokio::test]
+async fn d135_legacy_past_expiry_grant_stays_active_for_tls_until_host_or_grant_revoked() {
+    let mut fx = new_host_fixture();
+    let host_pk = fx.initial_device_pk;
+    let peer = fx.add_device(false);
+
+    // Issue a legacy grant whose nominal timestamp is far in the past (still > 0).
+    let legacy_past_exp: i64 = 1_600_000_000;
+    let gid = GrantId([0xD5; 16]);
+    fx.issue_grant_with_id(host_pk, gid, legacy_past_exp);
+
+    // Pure state preflight & live AclController both treat it as active.
+    let state_grant = find_active_cert_grant_in_state(&fx.state, &host_pk)
+        .expect("legacy past-expiry (> 0) grant must remain active while host is active");
+    assert_eq!(state_grant.grant_id, gid);
+    assert_eq!(state_grant.expires_at_unix, legacy_past_exp);
+
+    let acl = AclController::new(fx.state.clone(), host_pk, Some(fx.initial_device_sk.clone()))
+        .unwrap();
+    let cert_resolver = ShareCertResolver::new();
+    let fqdn = "legacy--mypen.p.example.invalid";
+    cert_resolver.insert_cert(fqdn, make_test_certified_key(fqdn));
+    acl.attach_cert_resolver(Arc::clone(&cert_resolver));
+    assert_eq!(acl.find_active_cert_grant().await.unwrap().grant_id, gid);
+    assert!(cert_resolver.has_cert(fqdn));
+
+    // Kicking the host (RevokeDevice) immediately clears find_active_cert_grant AND TLS certs!
+    let _other = peer;
+    let revoke_host = fx.revoke_device(host_pk);
+    let outcome = acl.apply_log_entry(revoke_host, None).await.unwrap();
+    assert!(outcome.self_revoked);
+    assert!(acl.find_active_cert_grant().await.is_none());
+    assert!(find_active_cert_grant_in_state(&fx.state, &host_pk).is_none());
+    assert!(cert_resolver.is_empty());
 }
 
 #[test]
@@ -844,7 +900,7 @@ async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_an
     );
     acl.attach_cert_resolver(Arc::clone(&cert_resolver));
     assert_eq!(cert_resolver.len(), 1);
-    assert!(acl.find_active_cert_grant(now).await.is_some());
+    assert!(acl.find_active_cert_grant().await.is_some());
 
     let root_session = acl
         .register_and_authorize(peer.pk)
@@ -894,7 +950,7 @@ async fn v022_set_device_host_false_cancels_sessions_connections_clears_certs_an
         "attached ShareCertResolver must be cleared immediately"
     );
     assert!(
-        acl.find_active_cert_grant(now).await.is_none(),
+        acl.find_active_cert_grant().await.is_none(),
         "RootPen CertGrant must be invalidated without any separate RevokeGrant"
     );
     assert_eq!(
@@ -1028,7 +1084,7 @@ async fn d100_delete_pen_and_cancel_delete_manage_sessions_certs_and_grants_with
     assert_eq!(cert_resolver.len(), 1);
 
     assert_eq!(
-        acl.find_active_cert_grant(now)
+        acl.find_active_cert_grant()
             .await
             .expect("grant active before DeletePen")
             .grant_id,
@@ -1088,11 +1144,11 @@ async fn d100_delete_pen_and_cancel_delete_manage_sessions_certs_and_grants_with
         "DeletePen must clear cached TLS certificates"
     );
     assert!(
-        acl.find_active_cert_grant(now).await.is_none(),
+        acl.find_active_cert_grant().await.is_none(),
         "DeletePen must disable active CertGrant lookup"
     );
     assert!(
-        find_active_cert_grant_in_state(&fx.state, &host_pk, now).is_none(),
+        find_active_cert_grant_in_state(&fx.state, &host_pk).is_none(),
         "find_active_cert_grant_in_state must return None while pending deletion"
     );
     let denied_err = acl
@@ -1128,7 +1184,7 @@ async fn d100_delete_pen_and_cancel_delete_manage_sessions_certs_and_grants_with
     assert!(!cancel_outcome.self_revoked);
     assert!(!acl.is_pending_delete().await);
     assert_eq!(
-        acl.find_active_cert_grant(now)
+        acl.find_active_cert_grant()
             .await
             .expect("grant restored after CancelDelete")
             .grant_id,
@@ -1174,7 +1230,7 @@ async fn d100_delete_pen_and_cancel_delete_manage_sessions_certs_and_grants_with
     assert!(!rec_cancel_outcome.pen_pending_delete);
     assert!(!acl.is_pending_delete().await);
     assert_eq!(
-        acl.find_active_cert_grant(now)
+        acl.find_active_cert_grant()
             .await
             .expect("grant restored after recovery CancelDelete")
             .grant_id,

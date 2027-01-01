@@ -121,6 +121,13 @@ pub const XCHACHA20_NONCE_LEN: usize = 24;
 /// Unique Layer-0 `CertGrant` identifier size in bytes (128 bits).
 pub const GRANT_ID_LEN: usize = 16;
 
+/// Wire sentinel `expires_at_unix` (`9999-12-31T23:59:59Z`) stamped on newly minted Layer-0
+/// `CertGrant` entries under D-135 Design A (host cert authority lasts until revoked).
+///
+/// Strictly positive (`> 0`) and valid across canonical CBOR, Go `time.Unix`, RFC 3339, SQL,
+/// JavaScript `Date`, and `v0.2.18` peers with zero wire or `ns1_grant_sig` format break.
+pub const CERT_GRANT_NO_EXPIRY_UNIX: i64 = 253_402_300_799;
+
 /// Top-level error type for `hogman-dag` authority and cryptographic operations.
 #[derive(Debug, Error)]
 pub enum DagError {

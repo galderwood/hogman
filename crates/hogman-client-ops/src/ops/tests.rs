@@ -2383,3 +2383,405 @@ fn i177_wipe_pen_local_state_never_follows_symlinks_or_junctions_in_pens_and_pob
         let _ = std::fs::remove_dir(&pobox_junction);
     }
 }
+
+/// Helper for D-137 migration tests: seeds a `MockRegistry` with an active owner-hosted pen
+/// whose owner host holds a single legacy finite `CertGrant` (`expires_at_unix`), plus an
+/// optional second active host whose grant was explicitly revoked (0 active grants).
+async fn setup_legacy_finite_grant_pen(
+    tag: &str,
+    finite_expires_at_unix: i64,
+    include_grantless_second_host: bool,
+) -> (
+    TempDirGuard,
+    MockRegistry,
+    ClientStore,
+    InMemoryHotKeychain,
+    InMemoryOwnerVault,
+    PenFixture,
+    hogman_dag::GrantId,
+    Option<hogman_dag::Ed25519PublicKey>,
+) {
+    let dir = TempDirGuard::new(tag);
+    let mock = MockRegistry::start().await;
+    let mut store = ClientStore::open(dir.path().to_path_buf()).unwrap();
+    let hot = InMemoryHotKeychain::new();
+    let owner = InMemoryOwnerVault::new();
+    let mut fx = build_active_host_pen_fixture(&mut store, &hot, &owner, mock.public_url().clone());
+
+    let client = RegistryClient::new(mock.public_url().clone(), true).unwrap();
+    let genesis_entry = fx.state.entry(1).unwrap().clone();
+    client
+        .create_pen(&fx.sk_owner, &genesis_entry, &[], None)
+        .await
+        .unwrap();
+
+    let host_pk = fx.sk_host_transport.public_key();
+    let legacy_grant_id = hogman_dag::GrantId::generate().unwrap();
+    let ns1_grant_sig = hogman_dag::sign_acme_root_grant(
+        &fx.sk_owner,
+        &fx.group_id,
+        fx.state.owner_epoch(),
+        &legacy_grant_id,
+        &host_pk,
+        finite_expires_at_unix,
+    );
+    let legacy_grant_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: fx.state.head_seq() + 1,
+        prev_hash: fx.state.head_hash(),
+        owner_epoch: fx.state.owner_epoch(),
+        recovery_epoch: fx.state.recovery_epoch(),
+        author: fx.sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(hogman_dag::IssueCertGrantOp {
+            grant_id: legacy_grant_id,
+            host_pubkey: host_pk,
+            expires_at_unix: finite_expires_at_unix,
+            ns1_grant_sig,
+        }),
+    }
+    .sign(&fx.sk_owner)
+    .unwrap();
+    fx.state.apply_entry(legacy_grant_entry.clone(), None).unwrap();
+    client
+        .append_entry(&fx.sk_owner, &fx.group_id, &legacy_grant_entry, None, &[])
+        .await
+        .unwrap();
+
+    let mut second_host_pk = None;
+    if include_grantless_second_host {
+        let host2_sk = Ed25519SecretKey::generate().unwrap();
+        let host2_pk = host2_sk.public_key();
+        let host2_kem = HybridKemKeyPair::generate().unwrap();
+        let host2_ek = host2_kem.public_key().unwrap();
+        let host2_pop = sign_device_pop(&host2_sk, &fx.group_id, &host2_ek).unwrap();
+        let host2_wrap = wrap_gmk(
+            &fx.gmk,
+            &host2_ek,
+            &fx.group_id,
+            fx.state.owner_epoch(),
+            fx.state.gmk_epoch(),
+            &host2_pk,
+        )
+        .unwrap();
+        let add_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: fx.state.head_seq() + 1,
+            prev_hash: fx.state.head_hash(),
+            owner_epoch: fx.state.owner_epoch(),
+            recovery_epoch: fx.state.recovery_epoch(),
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(host2_wrap.wrap_alg),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: host2_pk,
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: host2_ek,
+                device_pop: host2_pop,
+                is_host: true,
+                device_wrap: host2_wrap,
+            })),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        fx.state.apply_entry(add_entry.clone(), None).unwrap();
+        client
+            .append_entry(&fx.sk_owner, &fx.group_id, &add_entry, None, &[])
+            .await
+            .unwrap();
+        second_host_pk = Some(host2_pk);
+    }
+
+    store
+        .mutate_pen_with_locked_post_commit(
+            &fx.group_id,
+            Some(&fx.state),
+            |rec| {
+                rec.record_verified_authority_head(&fx.state);
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+
+    (
+        dir,
+        mock,
+        store,
+        hot,
+        owner,
+        fx,
+        legacy_grant_id,
+        second_host_pk,
+    )
+}
+
+#[tokio::test]
+async fn d137_legacy_finite_grant_migration_happy_path_issue_only_and_idempotent() {
+    let now = super::unix_now_secs();
+    let finite_exp = now + 90 * 86_400;
+    let (_dir, mock, mut store, hot, owner, fx, legacy_grant_id, grantless_host_pk) =
+        setup_legacy_finite_grant_pen("d137-happy", finite_exp, true).await;
+    let host_pk = fx.sk_host_transport.public_key();
+    let host_hex = host_pk.to_hex();
+    let grantless_pk = grantless_host_pk.unwrap();
+
+    let pre_state = mock.authority_state(fx.group_id).unwrap();
+    let pre_head_seq = pre_state.head_seq();
+    assert_eq!(
+        super::hosts_needing_legacy_cert_grant_migration(&pre_state),
+        vec![host_pk],
+        "only active host with finite grant and no sentinel grant should be targeted"
+    );
+
+    // 1. First owner write (`add_share`) triggers issue-only one-shot sentinel grant migration.
+    add_share(
+        &mut store,
+        &hot,
+        &owner,
+        "myfarm",
+        "photos",
+        &host_hex,
+        Some("Photos".to_owned()),
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("first owner write succeeds");
+
+    let after_first = mock.authority_state(fx.group_id).unwrap();
+    assert_eq!(
+        after_first.head_seq(),
+        pre_head_seq + 1,
+        "exactly one sentinel IssueCertGrant entry must be emitted"
+    );
+    let host_grants: Vec<_> = after_first
+        .effective_active_grants()
+        .filter(|(_, g)| g.host_pubkey == host_pk)
+        .collect();
+    assert_eq!(
+        host_grants.len(),
+        2,
+        "host must retain legacy finite grant AND gain new sentinel grant"
+    );
+    assert!(
+        after_first.active_grants().contains_key(&legacy_grant_id),
+        "legacy finite grant MUST NEVER be revoked during migration"
+    );
+    assert_eq!(
+        after_first
+            .active_grants()
+            .get(&legacy_grant_id)
+            .unwrap()
+            .expires_at_unix,
+        finite_exp
+    );
+    assert!(
+        host_grants
+            .iter()
+            .any(|(gid, g)| **gid != legacy_grant_id
+                && g.expires_at_unix == hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX),
+        "newly minted sentinel grant must carry CERT_GRANT_NO_EXPIRY_UNIX"
+    );
+    assert_eq!(
+        after_first
+            .effective_active_grants()
+            .filter(|(_, g)| g.host_pubkey == grantless_pk)
+            .count(),
+        0,
+        "active host with zero active grants must NOT be granted by legacy migration"
+    );
+    assert!(
+        super::hosts_needing_legacy_cert_grant_migration(&after_first).is_empty(),
+        "no hosts should remain eligible after sentinel grant migration"
+    );
+
+    // 2. Second owner write MUST emit 0 additional entries (strict idempotency).
+    add_share(
+        &mut store,
+        &hot,
+        &owner,
+        "myfarm",
+        "docs",
+        &host_hex,
+        Some("Docs".to_owned()),
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("second owner write succeeds");
+
+    let after_second = mock.authority_state(fx.group_id).unwrap();
+    assert_eq!(
+        after_second.head_seq(),
+        after_first.head_seq(),
+        "subsequent owner write must emit 0 additional grants once sentinel grant is present"
+    );
+
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn d137_legacy_finite_grant_migration_registry_rejection_nonfatal_and_retries() {
+    let now = super::unix_now_secs();
+    let finite_exp = now + 90 * 86_400;
+    let (_dir, mock, mut store, hot, owner, fx, legacy_grant_id, _) =
+        setup_legacy_finite_grant_pen("d137-reject-retry", finite_exp, false).await;
+    let host_pk = fx.sk_host_transport.public_key();
+    let host_hex = host_pk.to_hex();
+    let pre_head_seq = mock.authority_state(fx.group_id).unwrap().head_seq();
+
+    // 1. Simulate unupgraded registry rejecting CERT_GRANT_NO_EXPIRY_UNIX (> now + 90d).
+    mock.set_reject_sentinel_cert_grants(true);
+
+    // Primary owner write MUST still succeed cleanly!
+    add_share(
+        &mut store,
+        &hot,
+        &owner,
+        "myfarm",
+        "photos",
+        &host_hex,
+        Some("Photos".to_owned()),
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("primary owner write must remain non-fatal when registry rejects sentinel grant");
+
+    let after_rejected = mock.authority_state(fx.group_id).unwrap();
+    assert_eq!(
+        after_rejected.head_seq(),
+        pre_head_seq,
+        "rejected sentinel grant must not advance registry head_seq"
+    );
+    assert!(
+        after_rejected.active_grants().contains_key(&legacy_grant_id),
+        "legacy finite grant must remain active and unrevoked after rejection"
+    );
+    assert_eq!(
+        super::hosts_needing_legacy_cert_grant_migration(&after_rejected),
+        vec![host_pk],
+        "host must remain eligible for automatic retry on next owner write"
+    );
+
+    // 2. Registry upgrades and now accepts sentinel grants -> next owner write retries automatically!
+    mock.set_reject_sentinel_cert_grants(false);
+
+    let _opened = super::pobox_door::open_pobox_door(
+        &mut store,
+        &hot,
+        &owner,
+        "myfarm",
+        600,
+        Some(5),
+        false,
+        true,
+    )
+    .await
+    .expect("next owner write (open JoinPen door) succeeds and retries migration");
+
+    let after_retry = mock.authority_state(fx.group_id).unwrap();
+    assert_eq!(
+        after_retry.head_seq(),
+        pre_head_seq + 1,
+        "automatic retry on next owner write must emit the sentinel grant"
+    );
+    assert!(
+        after_retry.active_grants().contains_key(&legacy_grant_id),
+        "legacy finite grant must still remain unrevoked"
+    );
+    assert!(
+        after_retry
+            .effective_active_grants()
+            .any(|(gid, g)| *gid != legacy_grant_id
+                && g.host_pubkey == host_pk
+                && g.expires_at_unix == hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX),
+        "retried migration must stamp CERT_GRANT_NO_EXPIRY_UNIX"
+    );
+    assert!(super::hosts_needing_legacy_cert_grant_migration(&after_retry).is_empty());
+
+    mock.shutdown().await;
+}
+
+#[tokio::test]
+async fn d137_legacy_finite_grant_migration_v0214_v0218_expiry_filter_selects_sentinel() {
+    let now = super::unix_now_secs();
+    // Legacy finite grant ALREADY expired at `now` (`expires_at_unix <= now`), as experienced
+    // by pinned v0.2.14-v0.2.18 hostd/resolvers once Day 90 passes.
+    let expired_legacy_exp = now - 3_600;
+    let (_dir, mock, mut store, hot, owner, fx, legacy_grant_id, _) =
+        setup_legacy_finite_grant_pen("d137-compat-select", expired_legacy_exp, false).await;
+    let host_pk = fx.sk_host_transport.public_key();
+    let host_hex = host_pk.to_hex();
+
+    add_share(
+        &mut store,
+        &hot,
+        &owner,
+        "myfarm",
+        "wiki",
+        &host_hex,
+        Some("Wiki".to_owned()),
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("owner write succeeds and migrates expired finite grant");
+
+    let state = mock.authority_state(fx.group_id).unwrap();
+    let active_for_host: Vec<_> = state
+        .effective_active_grants()
+        .filter(|(_, g)| g.host_pubkey == host_pk)
+        .collect();
+    assert_eq!(
+        active_for_host.len(),
+        2,
+        "both expired legacy grant and newly minted sentinel grant must be present"
+    );
+    let (sentinel_grant_id, _) = active_for_host
+        .iter()
+        .find(|(gid, _)| **gid != legacy_grant_id)
+        .copied()
+        .expect("sentinel grant must be present");
+
+    // Simulate v0.2.14-v0.2.18 hostd/resolver grant selection:
+    // filter `expires_at_unix > now` and pick the grant with the largest `expires_at_unix`.
+    let select_legacy_compat_grant = |eval_now: i64| {
+        state
+            .effective_active_grants()
+            .filter(|(_, g)| g.host_pubkey == host_pk && g.expires_at_unix > eval_now)
+            .max_by_key(|(_, g)| g.expires_at_unix)
+    };
+
+    // Case A: at `now` (legacy grant expired: `expired_legacy_exp <= now`), selects sentinel grant!
+    let (selected_at_now_id, selected_at_now) = select_legacy_compat_grant(now)
+        .expect("v0.2.14-v0.2.18 filter must find sentinel grant when legacy grant is expired");
+    assert_eq!(selected_at_now_id, sentinel_grant_id);
+    assert_eq!(
+        selected_at_now.expires_at_unix,
+        hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX
+    );
+
+    // Case B: even BEFORE legacy grant expiry (`eval_now < expired_legacy_exp`), max-expiry
+    // selection STILL prefers the sentinel grant over the shorter finite grant!
+    let (selected_before_exp_id, selected_before_exp) =
+        select_legacy_compat_grant(expired_legacy_exp - 86_400)
+            .expect("max-expiry selection must select sentinel grant");
+    assert_eq!(selected_before_exp_id, sentinel_grant_id);
+    assert_eq!(
+        selected_before_exp.expires_at_unix,
+        hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX
+    );
+
+    mock.shutdown().await;
+}

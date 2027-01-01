@@ -987,16 +987,13 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             }
         }
 
-        // D-98: when default hosting is enabled, immediately grant the founding device a
-        // 90-day Root-Pen ACME CertGrant (seq=2) so `hogman share` works with zero extra steps.
-        // B3: failures here are non-fatal so the recovery phrase is never lost.
+        // D-98 / D-135: when default hosting is enabled, immediately grant the founding device a
+        // Root-Pen ACME CertGrant (seq=2, valid until revoked) so `hogman share` works with zero
+        // extra steps. B3: failures here are non-fatal so the recovery phrase is never lost.
         if enable_hosting {
             let grant_res: anyhow::Result<u64> = async {
-                let now_unix = unix_now_secs();
                 let grant_id = GrantId::generate()?;
-                let expires_at_unix = now_unix.saturating_add(
-                    crate::ops::AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400),
-                );
+                let expires_at_unix = hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX;
                 let ns1_grant_sig = sign_acme_root_grant(
                     &sk_owner,
                     &group_id,

@@ -10,7 +10,7 @@ use super::DEFAULT_PEN_APEX;
 
 const CLI_AFTER_HELP: &str = "Recovery & leaving: `hogman pen recover` (stolen/lost device) · `hogman pen leave` (leave a pen)";
 const OPEN_AFTER_HELP: &str = "Warning: bare `hogman open` waits in the foreground and auto-approves anyone who redeems the key before the door closes (default 15m, max 10 joins; Ctrl-C closes immediately).\nUse `--verify` for interactive 6-digit verification code confirmation (or `hogman inbox approve` when non-interactive), `--own-device` to pair another device of yours, `--close` to close an open door, or `--one` for a single-use key.";
-const DOCTOR_AFTER_HELP: &str = "Related maintenance commands: `hogman status --sync`, `hogman doctor --fix`, `hogman service status`, `hogman pen renew`.";
+const DOCTOR_AFTER_HELP: &str = "Related maintenance commands: `hogman status --sync`, `hogman doctor --fix`, `hogman service status`.";
 const SHARE_AFTER_HELP: &str = "Remove a share with `hogman share remove <name>`. For persistent config and TLS pinning (tls_pin), use hogman.toml + hogman apply. For raw TCP/UDP ports or game servers, use hogman listen.";
 const LISTEN_AFTER_HELP: &str = "For advanced listener options (sensitive ports, HTTP identity, relay fallback, Unix sockets), use hogman.toml + hogman apply";
 const CONNECT_AFTER_HELP: &str = "For persistent background connects and Unix socket binds, use hogman.toml + hogman apply";
@@ -188,7 +188,7 @@ pub enum Commands {
         save_registry: bool,
     },
 
-    /// Manage pens, member handles, owner-key vaults, cert grants, leaving, deletion, and recovery.
+    /// Manage pens, member handles, owner-key vaults, leaving, deletion, and recovery.
     Pen {
         #[command(subcommand)]
         action: PenCommand,
@@ -258,7 +258,7 @@ pub enum Commands {
     #[command(hide = true)]
     NativeHost(Box<NativeHostArgs>),
 
-    /// Issue a Layer-0 ACME `CertGrant` with zero-CBOR `ns1` attestation.
+    /// Issue a Layer-0 ACME `CertGrant` with zero-CBOR `ns1` attestation (valid until revoked).
     #[command(hide = true)]
     IssueGrant {
         /// Pen target (`<pen>`).
@@ -268,10 +268,6 @@ pub enum Commands {
         /// Target active host (`<handle|machine|64-hex>`).
         #[arg(long)]
         server: String,
-
-        /// Grant validity duration in days (`1..=90`, default 90).
-        #[arg(long, default_value_t = 90, hide = true)]
-        ttl_days: u64,
 
         /// Append grant locally without POSTing to `hogman-registry`.
         #[arg(long, hide = true)]
@@ -1219,21 +1215,6 @@ pub enum PenCommand {
     /// recovery without prior local state (omit `--pen` or pass `--pen <slug>` to verify).
     /// Pass `--dry-run` to preview without signing or mutating state.
     Recover(Box<RecoverArgs>),
-
-    /// Renew active HTTPS host ACME `CertGrant`s expiring within 30 days (Owner operation).
-    Renew {
-        /// Pen slug or 64-hex `GroupId` (omit to renew due grants across all locally owned active pens).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Validity duration in days for renewed grants (`1..=90`, default 90).
-        #[arg(long, default_value_t = 90)]
-        ttl_days: u64,
-
-        /// Append renewed grants locally without POSTing to `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
 
     /// Register an offline-initialized local pen on `hogman-registry` with an admission voucher or claim code.
     #[command(hide = true)]

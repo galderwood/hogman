@@ -744,6 +744,17 @@ impl DagFixture {
         (grant_id, entry)
     }
 
+    /// Issues and applies an `IssueCertGrant` entry for `host_pk` stamped with
+    /// [`crate::CERT_GRANT_NO_EXPIRY_UNIX`] (D-135 Design A: valid until revoked).
+    pub fn issue_grant_no_expiry(
+        &mut self,
+        host_pk: Ed25519PublicKey,
+    ) -> (GrantId, SignedLogEntry) {
+        let grant_id = GrantId::generate().expect("generate grant id");
+        let entry = self.issue_grant_with_id(host_pk, grant_id, crate::CERT_GRANT_NO_EXPIRY_UNIX);
+        (grant_id, entry)
+    }
+
     /// Applies an owner-signed `RevokeGrant` entry for `grant_id`.
     pub fn revoke_grant(&mut self, grant_id: GrantId) -> SignedLogEntry {
         let entry = self.sign_owner_op(None, LogOp::RevokeGrant(RevokeGrantOp { grant_id }));

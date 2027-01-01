@@ -35,7 +35,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use hogman_dag::{
@@ -1728,9 +1728,6 @@ pub fn preload_cached_certs_for_config(
     if !authority_state.is_host_active(host_pubkey) {
         return Ok(());
     }
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
     let storage = hogman_acme::AcmeStorage::open(acme_dir)?;
     let startup_policy = match dial_guard {
         Some(dg) => TargetValidationPolicy::with_self_listeners(
@@ -1755,8 +1752,7 @@ pub fn preload_cached_certs_for_config(
             continue;
         }
         if config.acme.is_some()
-            && crate::acl::find_active_cert_grant_in_state(authority_state, host_pubkey, now_unix)
-                .is_none()
+            && crate::acl::find_active_cert_grant_in_state(authority_state, host_pubkey).is_none()
         {
             match storage.load_cert(&share.fqdn) {
                 Ok(Some(_)) => {
@@ -1827,6 +1823,7 @@ pub fn preload_cached_certs_for_config(
 #[cfg(test)]
 mod nit2_tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use crate::config::UpstreamTarget;
     use hogman_dag::{
         AddDeviceOp, DirectorySnapshot, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,

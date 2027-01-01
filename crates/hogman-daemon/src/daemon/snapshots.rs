@@ -20,7 +20,7 @@ use crate::native_host::{
     MAX_OUTGOING_NATIVE_FRAME_BYTES, NativeExitEntry, NativeHostSnapshot, NativePenEntry,
     NativeShareEntry,
 };
-use crate::ops::{self, collect_expiring_cert_grants};
+use crate::ops;
 use crate::ops::pobox::parse_msg_id_hex;
 use crate::state::{
     ClientStore, EnvelopeLane, OwnerKeyVaultStore, PenClientRecord, PenLifecycleStatus,
@@ -72,9 +72,6 @@ pub struct AdminPenView {
     pub shares: Vec<AdminShareView>,
     #[serde(default)]
     pub pobox_envelopes: Vec<AdminEnvelopeView>,
-    /// Active host `CertGrant`s expiring within `<= 14d` (`#4416`).
-    #[serde(default)]
-    pub expiring_cert_grants: Vec<AdminExpiringGrantView>,
 }
 
 /// Safe read-only projection of a persisted [`PendingNotice`] (`#4665` §2):
@@ -117,16 +114,6 @@ pub struct AdminEnvelopeView {
     pub body_text: Option<String>,
 }
 
-/// Soon-expiring (`<= 14d`) active host `CertGrant` entry (`#4416`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminExpiringGrantView {
-    pub grant_id_hex: String,
-    pub host_pubkey_hex: String,
-    pub scope: String,
-    pub expires_at_unix: i64,
-    pub remaining_secs: i64,
-}
-
 /// Member summary included in [`AdminPenView`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminMemberView {
@@ -140,8 +127,8 @@ pub struct AdminMemberView {
     pub is_this_device: bool,
     #[serde(default)]
     pub is_owner_handle: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_cert_grant_expires_at_unix: Option<i64>,
+    #[serde(default)]
+    pub has_active_cert_grant: bool,
     #[serde(default)]
     pub share_count: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
@@ -649,11 +636,8 @@ fn build_admin_pen_view(
             let is_owner_handle = *pk == effective_pk_owner
                 || (local_is_owner && is_this_device)
                 || (owner_norm_handle.is_some() && member_norm_handle == owner_norm_handle);
-            let active_cert_grant_expires_at_unix = if grants_allowed && is_host {
-                ops::active_cert_grant_expiry_for_scope(state, pk, now_unix)
-            } else {
-                None
-            };
+            let has_active_cert_grant =
+                grants_allowed && is_host && ops::has_active_cert_grant_for_scope(state, pk);
             let share_count = shares_by_host.get(pk_hex.as_str()).copied().unwrap_or(0);
             let stream_service_count = streams_by_host.get(pk_hex.as_str()).copied().unwrap_or(0);
             members.push(AdminMemberView {
@@ -664,7 +648,7 @@ fn build_admin_pen_view(
                 fingerprint: ops::format_device_fingerprint(pk),
                 is_this_device,
                 is_owner_handle,
-                active_cert_grant_expires_at_unix,
+                has_active_cert_grant,
                 share_count,
                 stream_service_count,
             });
@@ -687,7 +671,7 @@ fn build_admin_pen_view(
                 fingerprint: ops::format_device_fingerprint(pk),
                 is_this_device,
                 is_owner_handle,
-                active_cert_grant_expires_at_unix: None,
+                has_active_cert_grant: false,
                 share_count,
                 stream_service_count,
             });
@@ -751,22 +735,6 @@ fn build_admin_pen_view(
             .then_with(|| a.msg_id_hex.cmp(&b.msg_id_hex))
     });
 
-    // 4. Expiring CertGrants (<= 14d remaining) (#4416).
-    let expiring_cert_grants = authority
-        .map(|st| {
-            collect_expiring_cert_grants(st, rec, Some(state_dir), now_unix)
-                .into_iter()
-                .map(|g| AdminExpiringGrantView {
-                    grant_id_hex: g.grant_id.to_hex(),
-                    host_pubkey_hex: g.host_pubkey.to_hex(),
-                    scope: g.scope_label,
-                    expires_at_unix: g.expires_at_unix,
-                    remaining_secs: g.remaining_secs,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
     let self_revokes_since_gmk_rotation = if local_is_owner {
         authority.map_or(0, ops::count_self_revokes_since_last_gmk_rotation)
     } else {
@@ -824,7 +792,6 @@ fn build_admin_pen_view(
         members,
         shares,
         pobox_envelopes,
-        expiring_cert_grants,
     }
 }
 

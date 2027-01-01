@@ -10,18 +10,18 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use hogman_cli::ops::{
-    AUTO_SERVER_CERT_GRANT_TTL_DAYS, ServerTargetResolution, load_or_init_master_seed,
-    load_owner_secret_key, load_verified_pen_gmk, prepare_server_target_candidates, server_disable,
-    server_enable, store_device_hybrid_kem,
+    ServerTargetResolution, load_or_init_master_seed, load_owner_secret_key, load_verified_pen_gmk,
+    prepare_server_target_candidates, server_disable, server_enable, store_device_hybrid_kem,
 };
 use hogman_cli::registry_client::RegistryClient;
 use hogman_cli::state::{
     ClientStore, PenClientRecord, open_hot_keychain, open_owner_vault,
 };
 use hogman_dag::{
-    AddDeviceOp, CanonicalCbor, Ed25519PublicKey, GrantId, HybridKemKeyPair, IssueCertGrantOp,
-    LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg, SignedDirectorySnapshot, UnsignedLogEntry,
-    WrapAlg, derive_pen_transport_key, sign_acme_root_grant, sign_device_pop, wrap_gmk,
+    AddDeviceOp, CERT_GRANT_NO_EXPIRY_UNIX, CanonicalCbor, Ed25519PublicKey, GrantId,
+    HybridKemKeyPair, IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
+    SignedDirectorySnapshot, UnsignedLogEntry, WrapAlg, derive_pen_transport_key,
+    sign_acme_root_grant, sign_device_pop, wrap_gmk,
 };
 use serde_json::Value;
 use url::Url;
@@ -590,8 +590,9 @@ pub fn member_id_for_test_directory(
 }
 
 /// Directly enrolls `member_dir` into `pen` owned by `owner_dir` via signed Layer-0 `AddDeviceOp`
-/// (+ optional 90-day Root-Pen `IssueCertGrantOp` when `is_server == true`) and updates the
-/// owner-signed encrypted directory + local pins. Returns `(approved_device_pubkey, optional_grant_id)`.
+/// (+ optional Root-Pen `IssueCertGrantOp` stamped with `CERT_GRANT_NO_EXPIRY_UNIX` when
+/// `is_server == true`) and updates the owner-signed encrypted directory + local pins.
+/// Returns `(approved_device_pubkey, optional_grant_id)`.
 #[allow(dead_code, clippy::too_many_arguments)]
 pub async fn enroll_direct_for_e2e(
     owner_dir: &Path,
@@ -665,13 +666,8 @@ pub async fn enroll_direct_for_e2e(
 
     let mut grant_id_opt = None;
     if is_server {
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
         let grant_id = GrantId::generate().expect("grant id");
-        let expires_at_unix =
-            now_unix.saturating_add(AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400));
+        let expires_at_unix = CERT_GRANT_NO_EXPIRY_UNIX;
         let ns1_grant_sig = sign_acme_root_grant(
             &sk_owner,
             &owner_rec.group_id,

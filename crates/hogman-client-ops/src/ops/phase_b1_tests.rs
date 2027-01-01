@@ -19,10 +19,10 @@ use hogman_test_support::spawn_selective_fault_proxy;
 use crate::mock_registry::MockRegistry;
 
 use crate::ops::{
-    AUTO_SERVER_CERT_GRANT_TTL_DAYS, LocalShareKind, LocalShareSpec, LocalSharesFile, PenTarget,
-    PublishHostShareRequest, PublishShareTarget, ResolveDeviceOpts, ResolvedDeviceMatch,
-    TargetValidationPolicy, load_or_init_master_seed, load_verified_pen_gmk, parse_pen_target,
-    publish_host_share, resolve_target_devices, store_device_hybrid_kem, store_owner_kem_keypair,
+    LocalShareKind, LocalShareSpec, LocalSharesFile, PenTarget, PublishHostShareRequest,
+    PublishShareTarget, ResolveDeviceOpts, ResolvedDeviceMatch, TargetValidationPolicy,
+    load_or_init_master_seed, load_verified_pen_gmk, parse_pen_target, publish_host_share,
+    resolve_target_devices, store_device_hybrid_kem, store_owner_kem_keypair,
     store_owner_secret_key, store_pen_gmk, sync_pen_once, validate_folder_target,
     validate_game_target, validate_web_target,
 };
@@ -157,8 +157,7 @@ impl LivePenFixture {
         let (added, grant_opt, signed_dir, state_snap, dir_snap, dir_seq, genesis_hash, slug) = {
             let mut dag = self.dag.lock().unwrap();
             let added = dag.add_device_with_key(dev_sk, is_server);
-            let grant_opt = is_server
-                .then(|| dag.issue_grant(added.pk, AUTO_SERVER_CERT_GRANT_TTL_DAYS * 86_400));
+            let grant_opt = is_server.then(|| dag.issue_grant_no_expiry(added.pk));
             dag.directory.members.insert(
                 added.pk,
                 MemberProfile {
@@ -1083,6 +1082,10 @@ async fn s7_server_enable_half_failure_retry_skips_set_device_host_and_issues_mi
             );
     assert_eq!(retry_out.set_host_seq, seq_after_half_fail);
     assert_eq!(retry_out.cert_grant_seq, seq_after_half_fail + 1);
+    assert_eq!(
+        retry_out.cert_grant_expires_at_unix,
+        hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX
+    );
 
     let st_after = fx.registry.authority_state(fx.group_id).unwrap();
     assert_eq!(

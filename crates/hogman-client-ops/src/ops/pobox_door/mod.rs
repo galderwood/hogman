@@ -582,6 +582,16 @@ pub async fn open_pobox_door_with_client(
         return Err(err.into());
     }
 
+    if door_kind == DoorKind::JoinPen {
+        let _ = crate::ops::cert_grants::migrate_legacy_finite_cert_grants_best_effort_ref(
+            store,
+            &state,
+            client,
+            &opener_sk,
+        )
+        .await;
+    }
+
     Ok(OpenedPoboxDoor {
         door_id,
         group_id: rec.group_id,

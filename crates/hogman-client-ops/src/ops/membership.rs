@@ -329,6 +329,13 @@ pub async fn kick_devices_checked(
         },
     )?;
 
+    if !self_revoked {
+        let _ = super::cert_grants::migrate_legacy_finite_cert_grants_best_effort(
+            store, &mut state, &client, &sk_owner,
+        )
+        .await;
+    }
+
     Ok(KickDeviceOutcome {
         group_id: rec.group_id,
         pen_slug: rec.pen_slug,
@@ -351,7 +358,7 @@ pub async fn kick_devices(
     device_pubkeys: &[Ed25519PublicKey],
     allow_insecure_http: bool,
 ) -> anyhow::Result<KickDeviceOutcome> {
-    kick_devices_checked(
+    Box::pin(kick_devices_checked(
         store,
         hot,
         owner,
@@ -359,7 +366,7 @@ pub async fn kick_devices(
         device_pubkeys,
         None,
         allow_insecure_http,
-    )
+    ))
     .await
 }
 

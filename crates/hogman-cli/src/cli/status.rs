@@ -87,8 +87,6 @@ pub struct PenStatusView {
     pub self_revokes_since_gmk_rotation: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub staged_recovery_keys: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cert_grant_status: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -401,7 +399,7 @@ fn build_pen_status_view(
     store: &ClientStore,
     rec: &PenClientRecord,
 ) -> PenStatusView {
-    let mut errors = Vec::new();
+    let errors = Vec::new();
     let mut warnings = Vec::new();
     let auth_state = match store.load_pen_authority_log_readonly(&rec.group_id) {
         Ok(st) => st,
@@ -674,11 +672,6 @@ fn build_pen_status_view(
         ));
     }
 
-    let is_sealed_active_owner = is_owner
-        && owner_key_custody.as_deref()
-            == Some(crate::state::OwnerCustodyKind::PasswordSealed.as_str());
-    let mut cert_grant_fail = false;
-    let mut cert_grant_warn = false;
     if matches!(rec.status, PenLifecycleStatus::Active)
         && let Some(ref st) = auth_state
     {
@@ -710,37 +703,7 @@ fn build_pen_status_view(
                 ));
             }
         }
-        for exp in crate::ops::collect_expiring_cert_grants(st, rec, Some(state_dir), now_unix) {
-            let host_fp = crate::ops::format_device_fingerprint(&exp.host_pubkey);
-            let scope = sanitize_cli_display(&exp.scope_label);
-            let status_desc = if exp.remaining_secs <= 0 {
-                "expired".to_owned()
-            } else {
-                let days = (exp.remaining_secs + 86_399) / 86_400;
-                format!("expires in <= {days}d")
-            };
-            if is_sealed_active_owner
-                && exp.remaining_secs < crate::ops::EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS
-            {
-                cert_grant_fail = true;
-                errors.push(format!(
-                    "CertGrant urgent renewal required (< 7d on password-sealed owner vault): host {host_fp} ({scope}) {status_desc} — run `hogman pen renew --pen {safe_slug}`"
-                ));
-            } else {
-                cert_grant_warn = true;
-                warnings.push(format!(
-                    "CertGrant renewal needed (<= 14d): host {host_fp} ({scope}) {status_desc} — run `hogman pen renew --pen {safe_slug}`"
-                ));
-            }
-        }
     }
-    let cert_grant_status = if cert_grant_fail {
-        Some("fail".to_owned())
-    } else if cert_grant_warn {
-        Some("warn".to_owned())
-    } else {
-        None
-    };
 
     let this_profile = rec
         .directory
@@ -785,7 +748,6 @@ fn build_pen_status_view(
         orphaned_share_slugs,
         self_revokes_since_gmk_rotation,
         staged_recovery_keys,
-        cert_grant_status,
         errors,
         warnings,
     }
@@ -1949,7 +1911,7 @@ mod tests {
     }
 
     #[test]
-    fn status_escalates_sealed_pen_cert_grant_under_7_days_and_reports_hot_key_backend() {
+    fn status_emits_zero_cert_grant_expiry_warnings_for_legacy_past_expiry_grant_and_reports_hot_key_backend() {
         use crate::state::{
             OwnerKeySlot, hot_key_backend_name, open_owner_vault, seal_active_hgo1_bundle,
         };
@@ -2120,51 +2082,41 @@ mod tests {
             (report, grant_id, host_sk.public_key())
         }
 
-        // 1. Unsealed owner pen < 7d -> cert_grant_status = "warn", errors empty.
+        // D-135 Design A: CertGrants last until revoked; status emits zero grant-expiry warnings
+        // or errors even on a sealed active-owner pen with a legacy near-expiry or past-expiry `> 0` grant.
         let (unsealed_3d, _, _) = build_case(false, 3);
         assert_eq!(unsealed_3d.hot_key_backend, hot_key_backend_name());
-        assert_eq!(
-            unsealed_3d.pens[0].cert_grant_status.as_deref(),
-            Some("warn")
-        );
         assert!(unsealed_3d.pens[0].errors.is_empty());
-        assert!(!unsealed_3d.pens[0].warnings.is_empty());
+        assert!(unsealed_3d.pens[0].warnings.is_empty());
 
-        // 2. Sealed active-owner pen 10d (7d..=14d) -> cert_grant_status = "warn", errors empty.
-        let (sealed_10d, _, _) = build_case(true, 10);
-        assert_eq!(
-            sealed_10d.pens[0].cert_grant_status.as_deref(),
-            Some("warn")
-        );
-        assert!(sealed_10d.pens[0].errors.is_empty());
-        assert!(!sealed_10d.pens[0].warnings.is_empty());
-
-        // 3. Sealed active-owner pen 3d (< 7d) -> cert_grant_status = "fail", urgent error
-        //    surfaced in both plain and JSON with ZERO grant IDs or 64-hex keys in error text.
-        let (sealed_3d, grant_id, host_pk) = build_case(true, 3);
-        assert_eq!(sealed_3d.pens[0].cert_grant_status.as_deref(), Some("fail"));
-        assert_eq!(sealed_3d.pens[0].errors.len(), 1);
+        let (sealed_past, grant_id, host_pk) = build_case(true, -5);
         assert!(
-            sealed_3d.pens[0].errors[0].contains("hogman pen renew --pen sealpen"),
-            "errors={:?}",
-            sealed_3d.pens[0].errors
+            sealed_past.pens[0].errors.is_empty(),
+            "legacy past-expiry grant must emit zero status errors: {:?}",
+            sealed_past.pens[0].errors
         );
-        assert!(!sealed_3d.pens[0].errors[0].contains(&grant_id.to_hex()));
-        assert!(!sealed_3d.pens[0].errors[0].contains(&host_pk.to_hex()));
+        assert!(
+            sealed_past.pens[0].warnings.is_empty(),
+            "legacy past-expiry grant must emit zero status warnings: {:?}",
+            sealed_past.pens[0].warnings
+        );
 
-        let plain = render_status_plain(&sealed_3d);
-        let json = serde_json::to_string_pretty(&sealed_3d).unwrap();
+        let plain = render_status_plain(&sealed_past);
+        let json = serde_json::to_string_pretty(&sealed_past).unwrap();
         assert!(
             plain.contains(&format!("Hot keys:    {}\n", hot_key_backend_name())),
             "plain=\n{plain}"
         );
-        assert!(plain.contains("! Error:"), "plain=\n{plain}");
+        assert!(
+            !plain.contains("hogman pen renew") && !plain.contains("CertGrant"),
+            "status plain output must omit grant expiry/renewal warnings:\n{plain}"
+        );
         assert!(
             !plain.contains(&grant_id.to_hex()) && !json.contains(&grant_id.to_hex()),
             "grant_id must never appear in status output"
         );
         assert!(!plain.contains(&host_pk.to_hex()));
-        assert!(json.contains("\"cert_grant_status\": \"fail\""));
+        assert!(!json.contains("cert_grant_status"));
     }
 
     #[test]
@@ -2663,7 +2615,7 @@ mod tests {
         store.upsert_pen(rec.clone()).unwrap();
         store.save_pen_authority_log(&state).unwrap();
 
-        // 1. Sealed idle host_a with 3-day grant and ZERO HTTPS shares -> cert_grant_status is None & 0 grant errors!
+        // 1. Sealed host_a with legacy 3-day grant and ZERO HTTPS shares -> 0 grant errors!
         let report_idle = build_status_report(
             &state_dir,
             &HogmanConfig::default(),
@@ -2679,10 +2631,6 @@ mod tests {
         assert_eq!(pen.retired_handles.len(), 1);
         assert_eq!(pen.retired_handles[0].handle, "former");
         assert_eq!(pen.retired_handles[0].member_id, "33".repeat(16));
-        assert_eq!(
-            pen.cert_grant_status, None,
-            "idle host with 0 HTTPS shares must not trigger status cert_grant warning/fail"
-        );
         assert!(pen.errors.is_empty());
         assert!(
             pen.warnings

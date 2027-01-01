@@ -100,6 +100,10 @@ pub struct MockFaults {
     /// in `GET /v2/pens/{group_id}/entries` JSON responses without changing the signed entries
     /// (simulates a lying registry disagreeing with the verified authority log head, `D-134`).
     pub entries_meta_override: Option<EntriesMetaOverride>,
+    /// If `true`, `POST /v2/pens/{group_id}/entries` rejects `LogOp::IssueCertGrant` entries with
+    /// `expires_at_unix >= CERT_GRANT_NO_EXPIRY_UNIX` with `400 Bad Request` (simulates a
+    /// pre-D-135 registry enforcing a 90-day TTL cap, `D-137`).
+    pub reject_sentinel_cert_grants: bool,
 }
 
 /// Optional top-level metadata field overrides injected into `GET /v2/pens/{group_id}/entries`
@@ -356,6 +360,16 @@ impl MockRegistry {
             .unwrap()
             .faults
             .stale_head_limit_on_entries = limit;
+    }
+
+    /// Simulates a pre-D-135 registry rejecting sentinel `IssueCertGrant` entries
+    /// (`expires_at_unix >= CERT_GRANT_NO_EXPIRY_UNIX`) with HTTP `400 Bad Request`.
+    pub fn set_reject_sentinel_cert_grants(&self, reject: bool) {
+        self.inner
+            .lock()
+            .unwrap()
+            .faults
+            .reject_sentinel_cert_grants = reject;
     }
 
     /// Overrides selected top-level metadata fields (`head_seq`, `owner_epoch`, `frozen`) in
@@ -1179,6 +1193,18 @@ async fn handle_append_entry(
     };
 
     let mut guard = st.inner.lock().unwrap();
+    if guard.faults.reject_sentinel_cert_grants
+        && matches!(
+            entry.body.op,
+            LogOp::IssueCertGrant(ref op)
+                if op.expires_at_unix >= hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX
+        )
+    {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "cert grant expires_at_unix exceeds legacy 90-day registry cap",
+        );
+    }
     let fleet = guard.fleet_relay_urls.clone();
     let has_active_sub = guard.active_subscription_pens.contains(&group_id);
     let Some(pen) = guard.pens.get_mut(&group_id) else {

@@ -14,7 +14,6 @@ use tracing::warn;
 
 use hogman_dag::GroupId;
 
-use crate::service::{ServiceEnv, ServiceKind, SystemCommandRunner, uninstall_service};
 use crate::state::{
     ClientStore, HotKeySlot, HotKeychainStore, OwnerKeyVaultStore, PenClientRecord,
     wipe_and_remove_private_file, wipe_pen_pobox_doors_locked,
@@ -31,16 +30,6 @@ pub struct LocalPenWipeReport {
     pub daemon_service_uninstalled: bool,
     pub master_seed_wiped: bool,
     pub remaining_pens: usize,
-}
-
-fn env_var_truthy(name: &str) -> bool {
-    std::env::var(name).ok().is_some_and(|v| {
-        let trimmed = v.trim();
-        !trimmed.is_empty()
-            && !trimmed.eq_ignore_ascii_case("0")
-            && !trimmed.eq_ignore_ascii_case("false")
-            && !trimmed.eq_ignore_ascii_case("no")
-    })
 }
 
 fn meta_is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
@@ -151,22 +140,6 @@ fn wipe_dir_regular_files_and_remove(dir: &Path, budget: &mut usize) -> bool {
     truncated
 }
 
-fn try_uninstall_service_best_effort(state_dir: &Path, kind: ServiceKind) -> bool {
-    let env = ServiceEnv::from_system(state_dir.to_path_buf());
-    let runner = SystemCommandRunner::new();
-    match uninstall_service(&env, &runner, kind) {
-        Ok(outcome) => outcome.removed,
-        Err(err) => {
-            warn!(
-                service = kind.service_name(),
-                %err,
-                "failed uninstalling per-user service during pen wipe"
-            );
-            false
-        }
-    }
-}
-
 fn wipe_pending_ops_for_pen(state_dir: &Path, gid_hex: &str) {
     let pending_dir = state_dir.join("pending");
     let entries = match std::fs::read_dir(&pending_dir) {
@@ -214,20 +187,20 @@ fn wipe_pending_invites_for_pen(state_dir: &Path, _gid: &GroupId, gid_hex: &str)
     }
 }
 
-/// Securely wipes all local state, files, pending invites, keychain slots, and (when 0 pens
-/// remain) per-user daemon service for `rec`.
-pub fn wipe_pen_local_state(
+/// Securely wipes all local state, files, pending invites, and keychain slots for `rec`.
+///
+/// Desktop callers (`hogman-host-ops::wipe_pen_local_state`) additionally uninstall the per-user
+/// daemon service when `remaining_pens == 0 && using_default_state_dir`.
+pub fn wipe_pen_local_state_core(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
     owner: &dyn OwnerKeyVaultStore,
     rec: &PenClientRecord,
-    using_default_state_dir: bool,
+    _using_default_state_dir: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<LocalPenWipeReport> {
     let gid = rec.group_id;
     let gid_hex = gid.to_hex();
-    let state_dir = store.root_dir().to_path_buf();
-    let allow_service_uninstall = using_default_state_dir && !env_var_truthy("HOGMAN_NO_SERVICE");
 
     // 1. Remove `gid` from `client_state.json` FIRST and wipe all pen/log/pending/invite/
     //    keychain artifacts (and master seed if 0 pens remain) while holding exclusive
@@ -354,14 +327,6 @@ pub fn wipe_pen_local_state(
             Ok((master_seed_wiped, first_keychain_err))
         })?;
 
-    // 2. Run OS service-manager subprocesses (`launchctl`/`systemctl`/`schtasks`) AFTER
-    //    releasing `.state.lock`.
-    let mut daemon_service_uninstalled = false;
-    if remaining_pens == 0 && allow_service_uninstall {
-        daemon_service_uninstalled =
-            try_uninstall_service_best_effort(&state_dir, ServiceKind::Daemon);
-    }
-
     if let Some(err) = first_keychain_err {
         return Err(err);
     }
@@ -369,7 +334,7 @@ pub fn wipe_pen_local_state(
     Ok(LocalPenWipeReport {
         group_id: gid,
         pen_slug: rec.pen_slug.clone(),
-        daemon_service_uninstalled,
+        daemon_service_uninstalled: false,
         master_seed_wiped,
         remaining_pens,
     })

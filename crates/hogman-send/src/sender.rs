@@ -27,8 +27,8 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use hogman_client_core::app_msg::{AppMsgStreamItem, subscribe_app_messages_via_ipc};
-use hogman_client_core::ephemeral_stream::{
+use hogman_desktop_platform::app_msg::{AppMsgStreamItem, subscribe_app_messages_via_ipc};
+use hogman_desktop_platform::ephemeral_stream::{
     EphemeralListenParams, EphemeralStreamClientError, ephemeral_stream_listen_once,
 };
 #[cfg(unix)]

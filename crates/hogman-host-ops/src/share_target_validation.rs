@@ -57,7 +57,7 @@ fn open_folder_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
 
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock())
+        .custom_flags(hogman_client_core::state::unix_o_nofollow() | hogman_client_core::state::unix_o_nonblock())
         .open(path)
 }
 

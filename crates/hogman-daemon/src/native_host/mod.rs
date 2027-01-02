@@ -92,13 +92,13 @@ pub enum NativeHostError {
     Io(#[from] io::Error),
 }
 
-impl From<hogman_client_core::unix_sock::UnixSocketError> for NativeHostError {
-    fn from(err: hogman_client_core::unix_sock::UnixSocketError) -> Self {
+impl From<hogman_desktop_platform::unix_sock::UnixSocketError> for NativeHostError {
+    fn from(err: hogman_desktop_platform::unix_sock::UnixSocketError) -> Self {
         match err {
-            hogman_client_core::unix_sock::UnixSocketError::InsecureDaemonSocket(msg) => {
+            hogman_desktop_platform::unix_sock::UnixSocketError::InsecureDaemonSocket(msg) => {
                 Self::InsecureDaemonSocket(msg)
             }
-            hogman_client_core::unix_sock::UnixSocketError::Io(io_err) => Self::Io(io_err),
+            hogman_desktop_platform::unix_sock::UnixSocketError::Io(io_err) => Self::Io(io_err),
         }
     }
 }

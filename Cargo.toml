@@ -7,8 +7,10 @@ members = [
     "crates/hogman-net",
     "crates/hogman-acme",
     "crates/hogman-client-core",
+    "crates/hogman-desktop-platform",
     "crates/hogman-owner-keys",
     "crates/hogman-client-ops",
+    "crates/hogman-host-ops",
     "crates/hogman-api-server",
     "crates/hogman-daemon",
     "crates/hogman-send",
@@ -41,8 +43,10 @@ hogman-win-proc = { path = "crates/hogman-win-proc" }
 hogman-net = { path = "crates/hogman-net" }
 hogman-acme = { path = "crates/hogman-acme" }
 hogman-client-core = { path = "crates/hogman-client-core" }
+hogman-desktop-platform = { path = "crates/hogman-desktop-platform" }
 hogman-owner-keys = { path = "crates/hogman-owner-keys" }
 hogman-client-ops = { path = "crates/hogman-client-ops" }
+hogman-host-ops = { path = "crates/hogman-host-ops" }
 hogman-api-server = { path = "crates/hogman-api-server" }
 hogman-daemon = { path = "crates/hogman-daemon" }
 hogman-send = { path = "crates/hogman-send" }

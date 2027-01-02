@@ -31,7 +31,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use hogman_client_core::ephemeral_stream::{
+use hogman_desktop_platform::ephemeral_stream::{
     EphemeralDialParams, EphemeralStreamClientError, ephemeral_stream_dial,
 };
 use hogman_client_core::state::{ClientStore, PenLifecycleStatus};

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::mpsc;
 
-pub use hogman_client_core::is_tui_active;
+pub use hogman_desktop_platform::is_tui_active;
 
 use crate::daemon::RotatingDaemonLog;
 
@@ -62,12 +62,12 @@ pub fn activate_tui_tracing_sink(tx: mpsc::Sender<String>) {
     *slot = Some(tx);
     TUI_LOG_DROPPED.store(0, Ordering::Release);
     TUI_LOG_DROPPED_DELTA.store(0, Ordering::Release);
-    hogman_client_core::set_tui_active(true);
+    hogman_desktop_platform::set_tui_active(true);
 }
 
 /// Restores `tracing` output back to `stderr` when leaving the alternate screen.
 pub fn deactivate_tui_tracing_sink() {
-    hogman_client_core::set_tui_active(false);
+    hogman_desktop_platform::set_tui_active(false);
     let mut slot = log_tx_slot().lock().unwrap_or_else(|e| e.into_inner());
     *slot = None;
 }

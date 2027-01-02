@@ -44,7 +44,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 #[cfg(unix)]
-use hogman_client_core::unix_sock::{
+use hogman_desktop_platform::unix_sock::{
     UnixSocketError, bind_hardened_unix_listener, current_effective_uid,
 };
 use hogman_dag::names::validate_pen_slug;

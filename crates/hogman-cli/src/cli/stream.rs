@@ -1943,17 +1943,17 @@ impl tokio::io::AsyncWrite for StdioStdout {
         #[cfg(unix)]
         if !self.shutdown_called {
             self.shutdown_called = true;
-            hogman_client_core::net_bind::shutdown_stdout_write_if_socket();
+            hogman_desktop_platform::net_bind::shutdown_stdout_write_if_socket();
         }
         std::task::Poll::Ready(Ok(()))
     }
 }
 
 /// Splices pure binary bytes between `stdin`/`stdout` and a cross-platform
-/// [`hogman_client_core::ephemeral_stream::EphemeralStreamIo`] (raw kernel half-close on Unix;
+/// [`hogman_desktop_platform::ephemeral_stream::EphemeralStreamIo`] (raw kernel half-close on Unix;
 /// transparent `win_stdio_v1` framing via `FramedWinPipeIo` on Windows).
 pub(crate) async fn splice_ephemeral_io_and_stdio<R, W>(
-    io: hogman_client_core::ephemeral_stream::EphemeralStreamIo,
+    io: hogman_desktop_platform::ephemeral_stream::EphemeralStreamIo,
     mut stdin: R,
     mut stdout: W,
     cancel: tokio_util::sync::CancellationToken,
@@ -2064,11 +2064,11 @@ where
 /// Executes `hogman stream <listen|dial>` using Core Primitive #3 (ephemeral peer-authenticated
 /// `ALPN_STREAM` via running `hogman daemon`).
 pub(super) async fn run_stream(ctx: &CliContext, args: StreamArgs) -> anyhow::Result<()> {
-    use hogman_client_core::ephemeral_stream::{
+    use hogman_desktop_platform::ephemeral_stream::{
         EPHEMERAL_STREAM_DEFAULT_TTL_SECS, EphemeralDialParams, EphemeralListenParams,
         ephemeral_stream_dial, ephemeral_stream_listen_once,
     };
-    use hogman_client_core::ipc_transport::{default_ipc_socket_path, is_ipc_endpoint_present};
+    use hogman_desktop_platform::ipc_transport::{default_ipc_socket_path, is_ipc_endpoint_present};
     use hogman_net::stream::EphemeralStreamToken;
 
     let ipc_path = default_ipc_socket_path(&ctx.state_dir);
@@ -3299,7 +3299,7 @@ response_header_timeout_secs = 300
 
     #[tokio::test]
     async fn splice_ephemeral_io_and_stdio_preserves_half_close_on_raw_and_framed_duplex() {
-        use hogman_client_core::ephemeral_stream::EphemeralStreamIo;
+        use hogman_desktop_platform::ephemeral_stream::EphemeralStreamIo;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         for framed in [false, true] {

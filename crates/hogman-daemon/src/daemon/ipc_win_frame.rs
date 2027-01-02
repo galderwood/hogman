@@ -2,7 +2,7 @@
 //! (`I-156`, Wave 4B-1).
 //!
 //! Core 5-byte `win_stdio_v1` framing (`DATA (0x01)` / `WRITE_EOF (0x02)`),
-//! [`WinStdioFrameDecoder`], and [`hogman_client_core::win_pipe_frame::FramedWinPipeIo`] live in
+//! [`WinStdioFrameDecoder`], and [`hogman_desktop_platform::win_pipe_frame::FramedWinPipeIo`] live in
 //! `hogman-client-core::win_pipe_frame` so `hogman-daemon`, `hogman-cli`, and leaf crates share
 //! one single audited implementation.
 
@@ -17,10 +17,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
-pub use hogman_client_core::win_pipe_frame::{
+pub use hogman_desktop_platform::win_pipe_frame::{
     FRAME_DATA, FRAME_HEADER_LEN, FRAME_WRITE_EOF, MAX_WIN_STDIO_FRAME_BYTES,
 };
-pub use hogman_client_core::win_pipe_frame::{
+pub use hogman_desktop_platform::win_pipe_frame::{
     WinStdioFrame, WinStdioFrameDecoder, is_pipe_eof_err, write_data_frame, write_eof_frame,
 };
 
@@ -747,7 +747,7 @@ mod tests {
 
     #[tokio::test]
     async fn win_framed_pipe_quic_slow_reader_graceful_drain_preserves_full_12mib_payload() {
-        use hogman_client_core::win_pipe_frame::FramedWinPipeIo;
+        use hogman_desktop_platform::win_pipe_frame::FramedWinPipeIo;
         use hogman_dag::ALPN_STREAM;
         use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
         use hogman_net::stream::{

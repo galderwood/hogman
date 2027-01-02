@@ -27,14 +27,12 @@ use hogman_dag::{
 
 use crate::mock_registry::MockRegistry;
 use crate::ops::{
-    BlankMachineEnrollConfig, LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec,
-    LocalSharesFile, RecoveryDeviceRiskFlag, RecoveryExecuteOptions, RecoveryRevocationPolicy,
-    default_shares_file_path, execute_recover_rotate_owner_phase1_only,
-    execute_recover_rotate_owner_with_options, format_device_fingerprint, load_or_init_master_seed,
-    load_owner_secret_key, load_staged_recovery, load_verified_pen_gmk, plan_blank_machine_recovery,
-    plan_recover_rotate_owner_with_options, resume_staged_recovery, save_local_shares_file,
+    BlankMachineEnrollConfig, RecoveryDeviceRiskFlag, RecoveryExecuteOptions,
+    RecoveryRevocationPolicy, execute_recover_rotate_owner_phase1_only,
+    execute_recover_rotate_owner_with_options_no_republish, load_or_init_master_seed, load_owner_secret_key,
+    load_staged_recovery, load_verified_pen_gmk, plan_blank_machine_recovery, plan_recover_rotate_owner_with_options, resume_staged_recovery_no_republish,
     store_device_hybrid_kem, store_owner_kem_keypair, store_owner_secret_key, store_pen_gmk,
-    sync_pen_once, unix_now_secs,
+    sync_pen_once_core, unix_now_secs,
 };
 use crate::registry_client::{RegistryClient, WrapUpload};
 use crate::state::{ClientStore, PenClientRecord, open_hot_keychain, open_owner_vault};
@@ -184,16 +182,6 @@ impl D134Fixture {
         gid
     }
 
-    async fn issue_owner_device_grant(&mut self) -> GrantId {
-        let (gid, grant_entry) = self.dag.issue_grant_no_expiry(self.dag.initial_device_pk);
-        let client = RegistryClient::new(self.reg_url.clone(), true).unwrap();
-        client
-            .append_entry(&self.dag.owner_sk, &self.group_id, &grant_entry, None, &[])
-            .await
-            .unwrap();
-        gid
-    }
-
     async fn publish_current_directory(&mut self) -> u64 {
         let dir_seq = self.dag.directory_seq + 1;
         let signed = SignedDirectorySnapshot::sign(
@@ -287,231 +275,6 @@ impl D134Fixture {
     async fn shutdown(self) {
         self.registry.shutdown().await;
     }
-}
-
-#[tokio::test]
-async fn d134_surgical_zero_downtime_reissues_confirmed_hosts_strips_unconfirmed_and_republishes_local_shares()
-{
-    let mut fx = D134Fixture::setup("surgfarm", "owner", true, true).await;
-    let owner_dev_pk = fx.dag.initial_device_pk;
-    let _owner_old_grant = fx.issue_owner_device_grant().await;
-
-    let (lost_laptop_pk, _) = fx
-        .add_device_on_registry("owner", "lost-laptop", false, Some([0x11; 16]), None)
-        .await;
-    let (h1_pk, h1_old_grant) = fx
-        .add_device_on_registry(
-            "ops",
-            "homebox",
-            true,
-            Some([0x22; 16]),
-            Some(40 * 86_400),
-        )
-        .await;
-    let (h2_pk, h2_old_grant) = fx
-        .add_device_on_registry(
-            "bob",
-            "unconfirmed-srv",
-            true,
-            Some([0x33; 16]),
-            Some(40 * 86_400),
-        )
-        .await;
-    let (alice_pk, _) = fx
-        .add_device_on_registry("alice", "alice-mac", false, Some([0x44; 16]), None)
-        .await;
-
-    // Populate directory shares for h1 ("docs") and h2 ("sketchy"), plus rogue relay override!
-    fx.dag.directory.shares.insert(
-        "docs--surgfarm".to_owned(),
-        ShareDefinition {
-            share_slug: "docs".to_owned(),
-            display_name: "Docs".to_owned(),
-            host_pubkey: h1_pk,
-            grant_id: h1_old_grant,
-        },
-    );
-    fx.dag.directory.shares.insert(
-        "sketchy--surgfarm".to_owned(),
-        ShareDefinition {
-            share_slug: "sketchy".to_owned(),
-            display_name: "Sketchy".to_owned(),
-            host_pubkey: h2_pk,
-            grant_id: h2_old_grant,
-        },
-    );
-    fx.dag.directory.allowed_relay_urls = vec!["https://thief-relay.example".to_owned()];
-    fx.publish_current_directory().await;
-    fx.sync_local_owner_record_to_dag();
-
-    // Seed local shares.json on owner host so Step 4 immediately republishes local shares at gmk_epoch=2!
-    let shares_path = default_shares_file_path(&fx.owner_dir, &fx.group_id);
-    let local_shares = LocalSharesFile {
-        version: LOCAL_SHARES_FILE_VERSION,
-        pen_slug: Some("surgfarm".to_owned()),
-        shares: vec![LocalShareSpec {
-            slug: "localapp".to_owned(),
-            fqdn: Some("localapp--surgfarm.pens.example".to_owned()),
-            kind: LocalShareKind::Web,
-            upstream_url: Some("http://127.0.0.1:8080".to_owned()),
-            tls_pin: None,
-            root_dir: None,
-            direct_only: false,
-        }],
-    };
-    save_local_shares_file(&shares_path, &local_shares).unwrap();
-
-    let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let hot = open_hot_keychain(&fx.owner_dir).unwrap();
-    let owner = open_owner_vault(&fx.owner_dir).unwrap();
-    let phrase = fx.dag.rec_bundle.phrase.clone();
-
-    let plan = plan_recover_rotate_owner_with_options(
-        &store,
-        "surgfarm",
-        &phrase,
-        RecoveryRevocationPolicy::Surgical {
-            revoked_devices: BTreeSet::from([lost_laptop_pk]),
-        },
-        None,
-        false,
-        true,
-        false,
-    )
-    .await
-    .expect("surgical plan must succeed");
-
-    assert!(!plan.is_blank_machine);
-    assert!(!plan.degraded_pubkey_only);
-    assert_eq!(plan.revoked_devices, vec![lost_laptop_pk]);
-    assert_eq!(plan.surviving_hosts.len(), 3); // owner_dev_pk, h1_pk, h2_pk
-    let h1_sum = plan
-        .surviving_hosts
-        .iter()
-        .find(|d| d.device_pubkey == h1_pk)
-        .unwrap();
-    assert_eq!(h1_sum.had_active_shares, vec!["docs".to_owned()]);
-    assert_eq!(h1_sum.fingerprint, format_device_fingerprint(&h1_pk));
-    assert!(h1_sum.kick_command.contains(&h1_pk.to_hex()));
-
-    // Confirm ONLY owner_dev_pk and h1_pk (leave h2_pk unconfirmed!).
-    let out = Box::pin(execute_recover_rotate_owner_with_options(
-        &mut store,
-        &hot,
-        &owner,
-        &phrase,
-        plan,
-        RecoveryExecuteOptions {
-            confirmed_surviving_hosts: BTreeSet::from([owner_dev_pk, h1_pk]),
-            blank_machine_enroll: None,
-            seal_password: None,
-        },
-    ))
-    .await
-    .expect("surgical zero-downtime execute must succeed");
-
-    assert_eq!(out.new_owner_epoch, 2);
-    assert_eq!(out.gmk_epoch, 2);
-    assert_eq!(out.directory_seq, 1);
-    assert!(out.local_host_shares_republished);
-    assert!(!out.resumed_from_staged_recovery);
-    assert_eq!(out.reissued_grants.len(), 2);
-    assert_eq!(out.preserved_share_names, vec!["docs--surgfarm".to_owned()]);
-    assert_eq!(out.stripped_share_names, vec!["sketchy--surgfarm".to_owned()]);
-    assert!(out.stripped_relay_overrides);
-
-    // Verify Layer-0 state on registry:
-    let reg_st = fx.registry.authority_state(fx.group_id).unwrap();
-    assert_eq!(reg_st.owner_epoch(), 2);
-    assert!(reg_st.revoked_pubkeys().contains(&lost_laptop_pk));
-    assert!(reg_st.active_devices().contains_key(&owner_dev_pk));
-    assert!(reg_st.active_devices().contains_key(&h1_pk));
-    assert!(reg_st.active_devices().contains_key(&h2_pk)); // stays active!
-    assert!(reg_st.active_devices().contains_key(&alice_pk));
-    // Old grants MUST be revoked unconditionally!
-    assert!(reg_st.revoked_grants().contains(&h1_old_grant.unwrap()));
-    assert!(reg_st.revoked_grants().contains(&h2_old_grant.unwrap()));
-    // Confirmed hosts have fresh epoch-2 grants; unconfirmed h2 has ZERO active grants!
-    let new_h1_grant = out
-        .reissued_grants
-        .iter()
-        .find(|g| g.host_pubkey == h1_pk)
-        .expect("h1 must receive fresh 90-day CertGrant");
-    assert!(reg_st.active_grants().contains_key(&new_h1_grant.grant_id));
-    assert!(
-        reg_st
-            .effective_active_grants()
-            .all(|(_, g)| g.host_pubkey != h2_pk),
-        "unconfirmed surviving host h2 must NOT receive a new CertGrant"
-    );
-
-    // Verify published directory on registry preserves h1's share with updated grant_id, strips h2's share, clears relays!
-    let owner_sk_2 = load_owner_secret_key(&owner, fx.group_id).unwrap();
-    let gmk2 = load_verified_pen_gmk(&hot, &reg_st).unwrap();
-    let reg_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
-    let dir_cbor = reg_client
-        .get_directory(&fx.group_id, &owner_sk_2)
-        .await
-        .unwrap()
-        .expect("directory must be published");
-    let reg_dir = SignedDirectorySnapshot::from_canonical_cbor(&dir_cbor)
-        .unwrap()
-        .verify_and_decrypt(&fx.group_id, &reg_st.pk_owner(), 2, 2, &gmk2)
-        .unwrap();
-    assert!(reg_dir.allowed_relay_urls.is_empty());
-    assert_eq!(reg_dir.shares.len(), 1);
-    assert_eq!(
-        reg_dir.shares["docs--surgfarm"].grant_id,
-        Some(new_h1_grant.grant_id)
-    );
-    assert!(!reg_dir.shares.contains_key("sketchy--surgfarm"));
-
-    // Local host shares were immediately republished to registry at gmk_epoch = 2!
-    assert_eq!(fx.registry.count_host_shares(fx.group_id), 1);
-    // Staged recovery continuation file was cleaned up!
-    assert!(
-        load_staged_recovery(&fx.owner_dir, &fx.group_id)
-            .unwrap()
-            .is_none()
-    );
-
-    // Also verify `--revoke-none` (Surgical with empty set) keeps ALL remaining devices!
-    let plan_none = plan_recover_rotate_owner_with_options(
-        &store,
-        "surgfarm",
-        &phrase,
-        RecoveryRevocationPolicy::Surgical {
-            revoked_devices: BTreeSet::new(),
-        },
-        None,
-        false,
-        true,
-        false,
-    )
-    .await
-    .unwrap();
-    assert!(plan_none.revoked_devices.is_empty());
-    assert_eq!(plan_none.kept_devices.len(), 4);
-    let out_none = Box::pin(execute_recover_rotate_owner_with_options(
-        &mut store,
-        &hot,
-        &owner,
-        &phrase,
-        plan_none,
-        RecoveryExecuteOptions {
-            confirmed_surviving_hosts: BTreeSet::from([h1_pk]),
-            blank_machine_enroll: None,
-            seal_password: None,
-        },
-    ))
-    .await
-    .unwrap();
-    assert_eq!(out_none.new_owner_epoch, 3);
-    assert!(out_none.revoked_devices.is_empty());
-    assert_eq!(out_none.kept_devices.len(), 4);
-    assert_eq!(out_none.reissued_grants.len(), 1);
-
-    fx.shutdown().await;
 }
 
 #[tokio::test]
@@ -799,7 +562,7 @@ async fn d134_all_risk_signals_and_emit_checkpoint_compaction_evasion() {
     //        (unblocked recovery invariant) and re-issues CERT_GRANT_NO_EXPIRY_UNIX!
     let hot = open_hot_keychain(&fx.owner_dir).unwrap();
     let owner = open_owner_vault(&fx.owner_dir).unwrap();
-    let rec_out = Box::pin(execute_recover_rotate_owner_with_options(
+    let rec_out = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut store_mut,
         &hot,
         &owner,
@@ -910,7 +673,7 @@ async fn d134_blank_machine_surgical_and_owner_handle_inheritance_never_hijacks_
     }
 
     // 3. Attempting to inherit another member's handle ("alice") MUST FAIL CLOSED!
-    let hijack_err = Box::pin(execute_recover_rotate_owner_with_options(
+    let hijack_err = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut blank_store,
         &blank_hot,
         &blank_owner,
@@ -933,7 +696,7 @@ async fn d134_blank_machine_surgical_and_owner_handle_inheritance_never_hijacks_
     assert!(hijack_err.to_string().contains("another active member"));
 
     // 4. Execute surgical blank-machine recovery inheriting owner's own handle automatically!
-    let out = Box::pin(execute_recover_rotate_owner_with_options(
+    let out = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut blank_store,
         &blank_hot,
         &blank_owner,
@@ -984,8 +747,8 @@ async fn d134_blank_machine_surgical_and_owner_handle_inheritance_never_hijacks_
     assert!(final_dir.members.contains_key(&alice_pk));
     assert!(final_dir.shares.contains_key("web--blankpen"));
 
-    // Blank machine is Active and passes full sync_pen_once cleanly!
-    sync_pen_once(
+    // Blank machine is Active and passes full sync_pen_once_core cleanly!
+    sync_pen_once_core(
         &mut blank_store,
         &blank_hot,
         &blank_owner,
@@ -1039,7 +802,7 @@ async fn d134_blank_machine_stolen_phase_b_zero_survivor_restores_retired_handle
     assert!(plan.kept_devices.is_empty());
     assert_eq!(plan.revoked_devices.len(), 2);
 
-    let out = Box::pin(execute_recover_rotate_owner_with_options(
+    let out = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut blank_store,
         &blank_hot,
         &blank_owner,
@@ -1240,7 +1003,7 @@ async fn d134_compacted_pen_backfilled_lookup_wrap_tampered_stale_wrap_and_stale
     let mut blank_store_mut = blank_store;
     let blank_hot = open_hot_keychain(&blank_dir).unwrap();
     let blank_owner = open_owner_vault(&blank_dir).unwrap();
-    let append_err = Box::pin(execute_recover_rotate_owner_with_options(
+    let append_err = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut blank_store_mut,
         &blank_hot,
         &blank_owner,
@@ -1483,7 +1246,7 @@ async fn d134_degraded_pre_upgrade_compacted_pen_omitted_wrap_pubkey_only_mode()
             revoked_devices: BTreeSet::from([alice_pk]),
         })
         .unwrap();
-    let out = Box::pin(execute_recover_rotate_owner_with_options(
+    let out = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut blank_store,
         &blank_hot,
         &blank_owner,
@@ -1595,7 +1358,7 @@ async fn d134_crash_after_rotate_owner_resume_restores_retired_handles_both_case
     .expect("rerun plan after crash must succeed");
     assert!(resume_plan.has_staged_resume);
 
-    let resumed_out = Box::pin(execute_recover_rotate_owner_with_options(
+    let resumed_out = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut blank_store,
         &blank_hot,
         &blank_owner,
@@ -1654,7 +1417,7 @@ async fn d134_crash_after_rotate_owner_resume_restores_retired_handles_both_case
     fx.shutdown().await;
 
     // --- Crash Case A: Enrolled surgical recovery killed right after registry commits seq N
-    //     BEFORE client promotes pending owner keys, then resumed via `resume_staged_recovery`! ---
+    //     BEFORE client promotes pending owner keys, then resumed via `resume_staged_recovery_no_republish`! ---
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -1769,7 +1532,7 @@ async fn d134_crash_after_rotate_owner_resume_restores_retired_handles_both_case
     )
     .await
     .unwrap();
-    let _drop_err = Box::pin(execute_recover_rotate_owner_with_options(
+    let _drop_err = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut o_store,
         &o_hot,
         &o_owner,
@@ -1804,8 +1567,8 @@ async fn d134_crash_after_rotate_owner_resume_restores_retired_handles_both_case
         .join(format!("{}-recover.json", fx2.group_id.to_hex()));
     std::fs::write(&staged_path, serde_json::to_vec_pretty(&staged_on_disk).unwrap()).unwrap();
 
-    // Resume directly via `resume_staged_recovery`!
-    let resumed2 = Box::pin(resume_staged_recovery(
+    // Resume directly via `resume_staged_recovery_no_republish`!
+    let resumed2 = Box::pin(resume_staged_recovery_no_republish(
         &mut o_store,
         &o_hot,
         &o_owner,
@@ -1815,7 +1578,7 @@ async fn d134_crash_after_rotate_owner_resume_restores_retired_handles_both_case
         true,
     ))
     .await
-    .expect("resume_staged_recovery after pre-promotion crash must succeed");
+    .expect("resume_staged_recovery_no_republish after pre-promotion crash must succeed");
 
     assert!(resumed2.resumed_from_staged_recovery);
     assert_eq!(resumed2.new_owner_epoch, 2);
@@ -1996,7 +1759,7 @@ async fn d134_confirmed_surviving_hosts_rejects_client_only_survivor_with_zero_m
     .unwrap();
     assert!(plan.kept_devices.contains(&client_pk));
 
-    let err = Box::pin(execute_recover_rotate_owner_with_options(
+    let err = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut store,
         &hot,
         &owner,

@@ -17,13 +17,43 @@ pub mod test_support {
 
 pub use hogman_tui as tui;
 
-pub use hogman_client_core::{
-    CliError, Result, config, net_bind, pac, peer_uid, registry_client,
-};
-pub use hogman_client_ops::{ops, service};
+pub use hogman_client_core::{CliError, Result, config, registry_client};
+pub use hogman_desktop_platform::{net_bind, pac, peer_uid, service};
 pub use hogman_daemon::{
     blind_proxy, browser_setup, daemon, native_host, stream_forward,
 };
+
+/// Unified `ops` re-export shim combining mobile-clean `hogman_client_ops::ops` with desktop
+/// host-publishing and service-uninstall wrappers from `hogman_host_ops`.
+pub mod ops {
+    pub use hogman_client_ops::ops::*;
+    pub use hogman_host_ops::{
+        AutoRepublishHostSharesOutcome, AutoRepublishHostSharesPlan, GAME_PORT_DENYLIST,
+        GAME_PORT_MIN, HostSharesCasToken, LOCAL_SHARES_FILE_VERSION, LOCAL_STREAMS_FILE_VERSION,
+        LocalAllowedPeers, LocalShareKind, LocalShareSpec, LocalSharesFile, LocalStreamSpec,
+        LocalStreamsFile, MAX_LOCAL_STREAMS_FILE_BYTES, MAX_PERSISTENT_STREAMS_PER_PEN,
+        MAX_STREAM_ALLOWED_PEERS, PreparedAutoRepublishHostShares, PreparedHostSharesOutcome,
+        PreparedHostSharesTx, PublishHostShareOutcome, PublishHostShareRequest,
+        PublishHostStreamOutcome, PublishHostStreamRequest, PublishShareForPenOutcome,
+        PublishShareTarget, RemoveHostShareOutcome, RemoveHostStreamOutcome,
+        TargetValidationPolicy, apply_host_shares_tx_pins,
+        auto_republish_local_host_shares_for_sync, build_merged_host_share_entries,
+        commit_auto_republish_local_host_shares, commit_host_shares_tx_record,
+        compute_host_share_entries_hash, default_shares_file_path, default_streams_file_path,
+        emit_ct_log_notice_once, execute_leave_pen, execute_recover_rotate_owner,
+        execute_recover_rotate_owner_with_options, format_ct_log_visibility_notice,
+        infer_publish_target, infer_publish_target_with_base_dir, is_denied_game_port,
+        load_local_shares_file_optional, load_verified_host_context_hot_only,
+        next_host_shares_seq_for_record, prepare_auto_republish_local_host_shares,
+        prepare_host_shares_tx, publish_host_share, publish_host_stream_service,
+        publish_host_stream_service_with_validator, publish_share_for_pen, recover_rotate_owner,
+        remove_host_share, remove_host_stream_service, remove_share_for_pen,
+        restore_host_streams_file, resume_staged_recovery, save_local_shares_file,
+        should_emit_ct_log_notice_before_write, sync_pen_once,
+        validate_and_advance_host_shares_record, validate_folder_target, validate_game_port,
+        validate_game_target, validate_web_target, wipe_pen_local_state,
+    };
+}
 
 // Compile-time RT-2 / RT-12 invariant: `hogman-cli`'s `dev-client` feature must always match
 // `hogman-client-core::dev_guard::IS_DEV_CLIENT`.
@@ -192,12 +222,12 @@ pub const DEFAULT_DAEMON_TRACING_FILTER: &str = "warn,hogman::stream_request=inf
 /// Default `tracing_subscriber::EnvFilter` directive for `--verbose` CLI commands when
 /// `RUST_LOG` is unset (`FRIC-035`).
 pub const VERBOSE_CLI_TRACING_FILTER: &str =
-    "warn,hogman_cli=debug,hogman_client_core=debug,hogman_client_ops=debug,hogman_owner_keys=debug,hogman_api_server=debug,hogman_daemon=debug,hogman_tui=debug,hogman_net=debug,hogman_hostd=debug";
+    "warn,hogman_cli=debug,hogman_client_core=debug,hogman_desktop_platform=debug,hogman_client_ops=debug,hogman_host_ops=debug,hogman_owner_keys=debug,hogman_api_server=debug,hogman_daemon=debug,hogman_tui=debug,hogman_net=debug,hogman_hostd=debug";
 
 /// Default `tracing_subscriber::EnvFilter` directive for `hogman --verbose daemon` when
 /// `RUST_LOG` is unset (`FRIC-035`).
 pub const VERBOSE_DAEMON_TRACING_FILTER: &str =
-    "warn,hogman_cli=debug,hogman_client_core=debug,hogman_client_ops=debug,hogman_owner_keys=debug,hogman_api_server=debug,hogman_daemon=debug,hogman_tui=debug,hogman_net=debug,hogman_hostd=debug,hogman::stream_request=info";
+    "warn,hogman_cli=debug,hogman_client_core=debug,hogman_desktop_platform=debug,hogman_client_ops=debug,hogman_host_ops=debug,hogman_owner_keys=debug,hogman_api_server=debug,hogman_daemon=debug,hogman_tui=debug,hogman_net=debug,hogman_hostd=debug,hogman::stream_request=info";
 
 /// Builds the default [`EnvFilter`] for `hogman daemon` when `RUST_LOG` is unset.
 pub fn default_daemon_env_filter() -> EnvFilter {

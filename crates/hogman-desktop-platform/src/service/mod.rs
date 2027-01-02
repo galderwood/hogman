@@ -24,7 +24,7 @@ pub use addon::{
     services_ledger_path, validate_addon_service_slug, verify_addon_cwd,
     verify_addon_service_spec,
 };
-pub use hogman_client_core::windows_acl;
+pub use crate::windows_acl;
 
 #[cfg(test)]
 mod tests;
@@ -1118,4 +1118,59 @@ pub fn uninstall_addon_service(
         ServicePlatform::Systemd => systemd::uninstall_addon(env, runner, name),
         ServicePlatform::Windows => windows::uninstall_addon(env, runner, name),
     }
+}
+
+fn env_var_truthy(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        let trimmed = v.trim();
+        !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("0")
+            && !trimmed.eq_ignore_ascii_case("false")
+            && !trimmed.eq_ignore_ascii_case("no")
+    })
+}
+
+/// Testable helper for [`maybe_uninstall_daemon_service_after_wipe`] accepting explicit runner
+/// and `no_service_env` flag.
+pub(crate) fn maybe_uninstall_daemon_service_after_wipe_with(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    remaining_pens: usize,
+    using_default_state_dir: bool,
+    no_service_env: bool,
+) -> bool {
+    if remaining_pens != 0 || !using_default_state_dir || no_service_env {
+        return false;
+    }
+    match uninstall_service(env, runner, ServiceKind::Daemon) {
+        Ok(outcome) => outcome.removed,
+        Err(err) => {
+            tracing::warn!(
+                service = ServiceKind::Daemon.service_name(),
+                %err,
+                "failed uninstalling per-user service during pen wipe"
+            );
+            false
+        }
+    }
+}
+
+/// Best-effort uninstall of the per-user daemon service after wiping the final local pen.
+///
+/// Only runs when `remaining_pens == 0`, `using_default_state_dir` is `true`, and
+/// `HOGMAN_NO_SERVICE` is unset/falsy. Returns `true` iff a service descriptor was removed.
+pub fn maybe_uninstall_daemon_service_after_wipe(
+    state_dir: &Path,
+    remaining_pens: usize,
+    using_default_state_dir: bool,
+) -> bool {
+    let env = ServiceEnv::from_system(state_dir.to_path_buf());
+    let runner = SystemCommandRunner::new();
+    maybe_uninstall_daemon_service_after_wipe_with(
+        &env,
+        &runner,
+        remaining_pens,
+        using_default_state_dir,
+        env_var_truthy("HOGMAN_NO_SERVICE"),
+    )
 }

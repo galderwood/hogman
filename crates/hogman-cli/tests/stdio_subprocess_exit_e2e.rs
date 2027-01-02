@@ -374,7 +374,7 @@ async fn write_remote_data(stream: &mut MockIpcStream, payload: &[u8]) {
     }
     #[cfg(windows)]
     {
-        hogman_client_core::win_pipe_frame::write_data_frame(stream, payload)
+        hogman_desktop_platform::win_pipe_frame::write_data_frame(stream, payload)
             .await
             .expect("write win_stdio_v1 DATA frame");
         stream.flush().await.expect("flush Windows pipe DATA frame");
@@ -390,7 +390,7 @@ async fn write_remote_eof(stream: &mut MockIpcStream) {
     }
     #[cfg(windows)]
     {
-        hogman_client_core::win_pipe_frame::write_eof_frame(stream)
+        hogman_desktop_platform::win_pipe_frame::write_eof_frame(stream)
             .await
             .expect("write win_stdio_v1 WRITE_EOF frame");
         stream.flush().await.expect("flush Windows pipe WRITE_EOF");
@@ -661,7 +661,7 @@ async fn run038b_connect_stdio_streams_large_piped_upload_without_loss_or_hang()
         };
         #[cfg(windows)]
         let received = {
-            use hogman_client_core::win_pipe_frame::{WinStdioFrame, WinStdioFrameDecoder};
+            use hogman_desktop_platform::win_pipe_frame::{WinStdioFrame, WinStdioFrameDecoder};
             let mut dec = WinStdioFrameDecoder::new();
             let mut buf = Vec::with_capacity(expected_for_server.len());
             while let Some(WinStdioFrame::Data(chunk)) = dec

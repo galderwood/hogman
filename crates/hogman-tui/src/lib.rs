@@ -39,8 +39,13 @@ pub mod tracing_sink;
 mod tests;
 
 pub(crate) use hogman_client_core::{config as client_config, registry_client};
-pub(crate) use hogman_client_ops::{ops, service};
+pub(crate) use hogman_desktop_platform::service;
 pub(crate) use hogman_daemon::{daemon, native_host};
+
+pub(crate) mod ops {
+    pub use hogman_client_ops::ops::*;
+    pub use hogman_host_ops::{publish_share_for_pen, remove_share_for_pen, sync_pen_once};
+}
 
 pub(crate) mod client_state {
     pub use hogman_client_core::state::*;

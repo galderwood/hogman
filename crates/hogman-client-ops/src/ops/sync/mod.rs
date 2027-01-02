@@ -312,12 +312,10 @@ fn prepare_pen_sync_inner(
     })
 }
 
-/// Performs one full fail-closed sync of `pen_or_group_id` against `hogman-registry`:
-/// - Preserves monotonic intra-epoch `(head_seq, head_hash)` prefix pinning (`R8-82-1`)
-/// - Never wipes `GMK` or quarantines on an unsigned HTTP 403 (zero cloud kill-switch)
-/// - Unwraps the device's `~1.15 KB` hybrid PQ `WrappedGmk`
-/// - Fetches, verifies, decrypts, and rollback-pins `GET /v2/pens/{group_id}/directory`.
-pub async fn sync_pen_once(
+/// Performs one full fail-closed sync of `pen_or_group_id` against `hogman-registry`, returning
+/// both [`SyncPenOutcome`] and the verified post-sync state/endpoint context needed by desktop
+/// host-share auto-republish (`hogman-host-ops`).
+pub async fn sync_pen_once_with_state(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
     owner: &dyn OwnerKeyVaultStore,
@@ -325,7 +323,7 @@ pub async fn sync_pen_once(
     registry_override: Option<Url>,
     save_registry: bool,
     allow_insecure_http: bool,
-) -> anyhow::Result<SyncPenOutcome> {
+) -> anyhow::Result<(SyncPenOutcome, Option<AuthorityState>, Url, Option<Url>)> {
     let prepared = prepare_pen_sync(
         store,
         hot,
@@ -359,49 +357,33 @@ pub async fn sync_pen_once(
         save_registry,
         false,
     )?;
-    if let Some(state) = state_opt
-        && !outcome.revoked
-        && !outcome.frozen
-        && !outcome.pending_delete
-        && !outcome.registry_access_denied
-        && outcome.gmk_unwrap_ok
-    {
-        // Synchronous immediate republish (zero jitter) when this active host holds
-        // unpublished local `shares.json`/`streams.json` for `state.gmk_epoch()` (`#6481`, `#6485`).
-        // Uses strictly `&dyn HotKeychainStore` (ZERO `sk_owner` access) and sanitized logs.
-        match crate::ops::auto_republish_local_host_shares_for_sync(
-            store,
-            hot,
-            &state,
-            &prepared.target_registry,
-            prepared.proxy_url.as_ref(),
-            prepared.allow_insecure_http,
-        )
-        .await
-        {
-            Ok(crate::ops::AutoRepublishHostSharesOutcome::Republished {
-                gmk_epoch,
-                entry_count,
-                ..
-            }) => {
-                tracing::info!(
-                    group_id = %outcome.group_id.to_hex(),
-                    pen_slug = %outcome.pen_slug,
-                    gmk_epoch,
-                    entry_count,
-                    "republished local host shares for current GMK epoch during sync"
-                );
-            }
-            Ok(_) => {}
-            Err(_) => {
-                tracing::warn!(
-                    group_id = %outcome.group_id.to_hex(),
-                    pen_slug = %outcome.pen_slug,
-                    gmk_epoch = state.gmk_epoch(),
-                    "deferred automatic host-shares republish during sync"
-                );
-            }
-        }
-    }
+    Ok((outcome, state_opt, prepared.target_registry, prepared.proxy_url))
+}
+
+/// Performs one full fail-closed sync of `pen_or_group_id` against `hogman-registry` (mobile-clean,
+/// without desktop local host-share auto-republish; desktop callers use `hogman_host_ops::sync_pen_once`):
+/// - Preserves monotonic intra-epoch `(head_seq, head_hash)` prefix pinning (`R8-82-1`)
+/// - Never wipes `GMK` or quarantines on an unsigned HTTP 403 (zero cloud kill-switch)
+/// - Unwraps the device's `~1.15 KB` hybrid PQ `WrappedGmk`
+/// - Fetches, verifies, decrypts, and rollback-pins `GET /v2/pens/{group_id}/directory`.
+pub async fn sync_pen_once_core(
+    store: &mut ClientStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
+    pen_or_group_id: &str,
+    registry_override: Option<Url>,
+    save_registry: bool,
+    allow_insecure_http: bool,
+) -> anyhow::Result<SyncPenOutcome> {
+    let (outcome, _, _, _) = sync_pen_once_with_state(
+        store,
+        hot,
+        owner,
+        pen_or_group_id,
+        registry_override,
+        save_registry,
+        allow_insecure_http,
+    )
+    .await?;
     Ok(outcome)
 }

@@ -610,7 +610,7 @@ pub(crate) fn execute_open_share_in_browser_with<F>(
 ) where
     F: FnOnce(&str) -> io::Result<()>,
 {
-    if !hogman_client_core::browser_open::should_open_cli_browser(true, ssh_connection, ssh_tty) {
+    if !hogman_desktop_platform::browser_open::should_open_cli_browser(true, ssh_connection, ssh_tty) {
         let msg = "SSH session — press y to copy URL";
         state.push_log(LogLevel::Info, msg);
         state.set_toast(LogLevel::Info, msg, now);
@@ -964,7 +964,7 @@ pub async fn run_terminal_with_door_and_cache(
                                     std::env::var_os("SSH_CONNECTION").as_deref(),
                                     std::env::var_os("SSH_TTY").as_deref(),
                                     Instant::now(),
-                                    hogman_client_core::browser_open::open_url_in_browser_nonblocking,
+                                    hogman_desktop_platform::browser_open::open_url_in_browser_nonblocking,
                                 );
                             }
                             other => {

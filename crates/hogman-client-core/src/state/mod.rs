@@ -24,13 +24,19 @@ pub use fs_security::{
     PrivateFileStamp, read_private_file_bounded_readonly_with_stamp, unix_o_directory,
     unix_o_nofollow, unix_o_nonblock,
 };
+#[cfg(windows)]
+pub use fs_security::{
+    apply_windows_owner_only_dacl, apply_windows_owner_only_dacl_file,
+    verify_windows_owner_only_dacl, verify_windows_private_owner,
+};
 pub use fs_security::{
     VerifiedPrivateDir, acquire_state_lock_exclusive, acquire_state_lock_shared,
     atomic_write_private, atomic_write_private_strict_in_dir, atomic_write_private_user_path,
     atomic_write_public_utf8, atomic_write_verified_file, cleanup_retired_agent_results_dir,
     cleanup_retired_agent_results_dir_in_pobox_dir, cleanup_retired_sealed_secrets_dir,
     cleanup_retired_sealed_secrets_dir_in_pobox_dir, cleanup_retired_wakes_file,
-    cleanup_retired_wakes_file_in_pen_dir, create_dir_all_with_mode, ensure_private_dir,
+    cleanup_retired_wakes_file_in_pen_dir, create_dir_all_with_mode, current_uid,
+    ensure_private_dir,
     is_symlink_or_reparse_point, open_validated_folder_file, open_verified_owner_0600_file,
     read_private_file_bounded_readonly, read_private_file_strict_with_dir_pin,
     read_regular_file_nofollow_bounded_optional, read_regular_file_nofollow_bounded_zeroizing,

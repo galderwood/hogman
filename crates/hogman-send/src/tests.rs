@@ -15,7 +15,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use hogman_client_core::ephemeral_stream::{EphemeralStreamIo, EphemeralStreamToken};
+use hogman_desktop_platform::ephemeral_stream::{EphemeralStreamIo, EphemeralStreamToken};
 use hogman_client_core::state::{
     ClientStore, EnvelopeLane, PenClientRecord, PendingEnvelope, PoboxEnvelopeStore,
     PoboxReplayCache,
@@ -372,12 +372,13 @@ fn hogman_send_crate_boundary_enforces_strict_leaf_isolation() {
         "RT-12a violation: hogman-send/Cargo.toml must not define a `dev-client` feature"
     );
 
-    // Direct workspace dependencies strictly allowlisted to the 4 leaf dependencies.
+    // Direct workspace dependencies strictly allowlisted to the 5 leaf/platform dependencies.
     graph.assert_direct_workspace_allowlist(
         "hogman-send",
         &[
             "hogman-dag",
             "hogman-client-core",
+            "hogman-desktop-platform",
             "hogman-darwin-proc",
             "hogman-win-proc",
         ],
@@ -392,6 +393,7 @@ fn hogman_send_crate_boundary_enforces_strict_leaf_isolation() {
         "hogman-hostd",
         "hogman-owner-keys",
         "hogman-client-ops",
+        "hogman-host-ops",
         "hogman-api-server",
         "hogman-tui",
         "hogman-cli",
@@ -421,6 +423,7 @@ fn hogman_send_crate_boundary_enforces_strict_leaf_isolation() {
         "hogman-hostd",
         "hogman-owner-keys",
         "hogman-client-ops",
+        "hogman-host-ops",
         "hogman-api-server",
         "hogman-tui",
         "hogman-cli",
@@ -444,6 +447,7 @@ fn hogman_send_crate_boundary_enforces_strict_leaf_isolation() {
         "hogman_hostd",
         "hogman_owner_keys",
         "hogman_client_ops",
+        "hogman_host_ops",
         "hogman_api_server",
         "hogman_tui",
         "hogman_cli::",

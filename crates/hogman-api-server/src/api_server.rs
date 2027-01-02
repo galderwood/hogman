@@ -78,7 +78,7 @@ use hogman_client_core::state::{
 };
 use hogman_client_core::unix_now_secs;
 #[cfg(unix)]
-use hogman_client_core::unix_sock::{UnixSocketError, bind_hardened_unix_listener};
+use hogman_desktop_platform::unix_sock::{UnixSocketError, bind_hardened_unix_listener};
 
 #[cfg(unix)]
 use crate::api_dial::unlink_owned_socket;

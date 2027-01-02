@@ -26,19 +26,18 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use hogman_client_core::app_msg::{AppMsgSendParams, send_app_msg_via_ipc};
-use hogman_client_core::ephemeral_stream::{
+use hogman_desktop_platform::app_msg::{AppMsgSendParams, send_app_msg_via_ipc};
+use hogman_desktop_platform::ephemeral_stream::{
     EphemeralDialParams, EphemeralListenParams, EphemeralStreamClientError, ephemeral_stream_dial,
     ephemeral_stream_listen_once,
 };
-use hogman_client_core::ipc_transport::default_ipc_socket_path;
+use hogman_desktop_platform::ipc_transport::default_ipc_socket_path;
 use hogman_client_core::registry_client::RegistryClient;
 use hogman_client_core::state::{
     ClientStore, HotKeySlot, HotKeychainStore, KeySyncPolicy, PenClientRecord, open_hot_keychain,
 };
-use hogman_client_ops::ops::{
-    default_streams_file_path, store_device_hybrid_kem, store_pen_gmk,
-};
+use hogman_client_ops::ops::{store_device_hybrid_kem, store_pen_gmk};
+use hogman_host_ops::default_streams_file_path;
 use hogman_daemon::daemon::{
     DEFAULT_PEN_MAX_INBOUND_CONNECTIONS, DaemonConfig, DaemonRuntime, EphemeralListenerReceiver,
     LivePenRouteTable, PenInboundRouter, VerifiedAuthorityRoutes,

@@ -22,19 +22,18 @@ use crate::state::{
     canonical_share_scope_key, open_owner_vault_readonly,
 };
 
-use super::cert_status::default_cert_status_path;
-use super::resolve::PenTarget;
-use super::server::format_short_device_fingerprint;
+use hogman_client_ops::ops::{
+    PenTarget, default_cert_status_path, format_short_device_fingerprint,
+    has_active_cert_grant_for_scope, load_master_seed_readonly, load_or_init_master_seed,
+    load_verified_pen_gmk, resolve_pen, sync_authority_state_from_registry,
+};
+
 use super::share_target_validation::{
     LocalShareKind, LocalShareSpec, LocalSharesFile, TargetValidationPolicy, is_denied_game_port,
     load_local_shares_file_optional, save_local_shares_file, validate_folder_target,
     validate_web_target,
 };
-use super::sync_reconstruct::sync_authority_state_from_registry;
-use super::{
-    LocalStreamSpec, LocalStreamsFile, default_streams_file_path, load_or_init_master_seed,
-    load_verified_pen_gmk, resolve_pen,
-};
+use super::{LocalStreamSpec, LocalStreamsFile, default_streams_file_path};
 
 pub use hogman_client_core::share_query::default_shares_file_path;
 
@@ -989,7 +988,7 @@ pub async fn publish_host_share(
     // any online host lacking an active grant fails closed with exact remediation.
     if share_kind.requires_cert_grant() {
         let has_active_grant =
-            super::has_active_cert_grant_for_scope(&state, &rec.device_pubkey);
+            has_active_cert_grant_for_scope(&state, &rec.device_pubkey);
         if !has_active_grant && !req.offline {
             let is_owner = open_owner_vault_readonly(store.root_dir())
                 .inspect_owner_state(rec.group_id)
@@ -1636,7 +1635,7 @@ pub fn prepare_auto_republish_local_host_shares(
     };
 
     // Derive `sk_device` strictly from hot master seed (NEVER touches `sk_owner`).
-    let master_seed = super::load_master_seed_readonly(keychain)?;
+    let master_seed = load_master_seed_readonly(keychain)?;
     let sk_device = derive_pen_transport_key(&master_seed, &group_id);
     if sk_device.public_key() != own_pk {
         bail!("derived local device key does not match pinned device_pubkey");

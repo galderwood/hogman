@@ -11,6 +11,111 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{CliError, Result};
 
+/// Returns the current process's effective Unix UID using zero `unsafe` code,
+/// cached in a process-wide [`std::sync::OnceLock`].
+pub fn current_uid() -> std::result::Result<u32, String> {
+    #[cfg(unix)]
+    {
+        static CACHED_UID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        Ok(*CACHED_UID.get_or_init(|| rustix::process::geteuid().as_raw()))
+    }
+    #[cfg(not(unix))]
+    {
+        Err("effective Unix UID is unsupported on this OS".to_owned())
+    }
+}
+
+/// On Windows, applies a protected private DACL on `path` granting Full Control strictly to
+/// `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`
+/// (with `(OI)(CI)` inheritance flags on directories and none on files) via handle-based Win32
+/// Security APIs in `hogman-win-proc`, preserving `#![forbid(unsafe_code)]`
+/// (`#4651` #1, `N6`, `PERF-WIN-001`).
+#[cfg(windows)]
+pub fn apply_windows_owner_only_dacl(path: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let clean = hogman_win_proc::sddl::strip_windows_verbatim_prefix(path);
+    hogman_win_proc::apply_owner_only_dacl(&clean).with_context(|| {
+        format!(
+            "failed applying owner-only Windows DACL to '{}'",
+            clean.display()
+        )
+    })
+}
+
+/// On Windows, applies a protected private DACL directly onto an already-open [`std::fs::File`]
+/// handle (opened with [`hogman_win_proc::PRIVATE_NEW_FILE_ACCESS_MODE`]), granting Full Control
+/// strictly to `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators
+/// (S-1-5-32-544)}` with zero path re-open, zero TOCTOU, and zero `MAX_PATH` sensitivity
+/// (`#6088`).
+#[cfg(windows)]
+pub fn apply_windows_owner_only_dacl_file(file: &std::fs::File) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    hogman_win_proc::apply_owner_only_dacl_on_file(file)
+        .context("failed applying owner-only Windows DACL on open file handle")
+}
+
+/// On Windows, reads the cached current user SID and handle-based SDDL for `target` via
+/// `hogman-win-proc` (rejecting reparse points) and enforces owner-only DACL security invariants.
+#[cfg(windows)]
+pub fn verify_windows_owner_only_dacl(target: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let clean_target = hogman_win_proc::sddl::strip_windows_verbatim_prefix(target);
+    let current_sid = hogman_win_proc::current_user_sid_string().with_context(|| {
+        format!(
+            "failed resolving current Windows user SID while verifying '{}'",
+            clean_target.display()
+        )
+    })?;
+    let sddl = hogman_win_proc::read_path_sddl(&clean_target, true).with_context(|| {
+        format!(
+            "Windows owner-only DACL verification failed for '{}'",
+            clean_target.display()
+        )
+    })?;
+    hogman_win_proc::sddl::verify_windows_owner_only_sddl(&sddl, current_sid).with_context(|| {
+        format!(
+            "Windows owner-only DACL check failed for '{}'. Fix permissions with: {}",
+            clean_target.display(),
+            hogman_win_proc::sddl::windows_owner_only_icacls_hint(
+                &clean_target.display().to_string(),
+                current_sid
+            )
+        )
+    })
+}
+
+/// On Windows, reads the cached current user SID and handle-based SDDL for `target` via
+/// `hogman-win-proc` (rejecting reparse points) and enforces owner SID checks for private files.
+#[cfg(windows)]
+pub fn verify_windows_private_owner(target: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let clean_target = hogman_win_proc::sddl::strip_windows_verbatim_prefix(target);
+    let current_sid = hogman_win_proc::current_user_sid_string().with_context(|| {
+        format!(
+            "failed resolving current Windows user SID while verifying owner of '{}'",
+            clean_target.display()
+        )
+    })?;
+    let sddl = hogman_win_proc::read_path_sddl(&clean_target, true).with_context(|| {
+        format!(
+            "Windows private owner verification failed for '{}'",
+            clean_target.display()
+        )
+    })?;
+    hogman_win_proc::sddl::verify_windows_private_owner_sddl(&sddl, current_sid).with_context(
+        || {
+            format!(
+                "Windows private owner check failed for '{}'",
+                clean_target.display()
+            )
+        },
+    )
+}
+
 /// Platform-exact `O_NONBLOCK` flag value for `OpenOptionsExt::custom_flags`.
 #[cfg(unix)]
 #[inline]
@@ -61,7 +166,7 @@ fn check_not_symlink_or_reparse(path: &Path, meta: &std::fs::Metadata, label: &s
 #[cfg(unix)]
 fn verify_unix_uid(path: &Path, meta: &std::fs::Metadata, label: &str) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let expected_uid = crate::peer_uid::current_uid().map_err(CliError::Config)?;
+    let expected_uid = current_uid().map_err(CliError::Config)?;
     if meta.uid() != expected_uid {
         return Err(CliError::Config(format!(
             "refusing {label} '{}' owned by UID {} (expected UID {expected_uid})",
@@ -446,7 +551,7 @@ fn verify_windows_owner_only_path(path: &Path, expect_dir: bool) -> Result<()> {
             path.display()
         )));
     }
-    crate::windows_acl::verify_windows_owner_only_dacl(path)
+    verify_windows_owner_only_dacl(path)
         .map_err(|err| CliError::Config(format!("{err:#}")))
 }
 
@@ -481,7 +586,7 @@ pub fn verify_or_create_private_dir_strict(dir: &Path) -> Result<VerifiedPrivate
             Ok(_) => verify_windows_owner_only_path(dir, true)?,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir_all(dir)?;
-                crate::windows_acl::apply_windows_owner_only_dacl(dir)
+                apply_windows_owner_only_dacl(dir)
                     .map_err(|err| CliError::Config(err.to_string()))?;
                 verify_windows_owner_only_path(dir, true)?;
             }
@@ -670,7 +775,7 @@ pub fn atomic_write_private_strict_in_dir(
         let mut file = open_private_new_file(&tmp_path)?;
         #[cfg(windows)]
         {
-            crate::windows_acl::apply_windows_owner_only_dacl_file(&file)
+            apply_windows_owner_only_dacl_file(&file)
                 .map_err(|err| CliError::Config(err.to_string()))?;
         }
         file.write_all(bytes)?;
@@ -717,7 +822,7 @@ pub fn verify_optional_regular_owner_file(path: &Path) -> Result<()> {
                 )));
             }
             #[cfg(windows)]
-            crate::windows_acl::verify_windows_owner_only_dacl(path)
+            verify_windows_owner_only_dacl(path)
                 .map_err(|err| CliError::Config(format!("{err:#}")))?;
             #[cfg(unix)]
             verify_unix_private_file_meta(path, &meta, "file", "insecure mode")?;
@@ -775,10 +880,10 @@ pub fn open_verified_owner_0600_file(
     {
         check_not_symlink_or_reparse(path, &meta, "file")?;
         if !existed_before {
-            crate::windows_acl::apply_windows_owner_only_dacl(path)
+            apply_windows_owner_only_dacl(path)
                 .map_err(|err| CliError::Config(err.to_string()))?;
         }
-        crate::windows_acl::verify_windows_owner_only_dacl(path)
+        verify_windows_owner_only_dacl(path)
             .map_err(|err| CliError::Config(format!("{err:#}")))?;
     }
     #[cfg(unix)]
@@ -823,10 +928,10 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         if !existed {
-            crate::windows_acl::apply_windows_owner_only_dacl(dir)
+            apply_windows_owner_only_dacl(dir)
                 .map_err(|err| CliError::Config(err.to_string()))?;
         }
-        crate::windows_acl::verify_windows_owner_only_dacl(dir)
+        verify_windows_owner_only_dacl(dir)
             .map_err(|err| CliError::Config(format!("{err:#}")))?;
     }
     #[cfg(unix)]
@@ -914,7 +1019,7 @@ fn tighten_existing_private_subdir_platform(dir: &Path) {
             return;
         }
 
-        let expected_uid = match crate::peer_uid::current_uid() {
+        let expected_uid = match current_uid() {
             Ok(uid) => uid,
             Err(err) => {
                 tracing::warn!(
@@ -975,7 +1080,7 @@ pub fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(CliError::Io(err)),
         }
-        if let Err(err) = crate::windows_acl::verify_windows_private_owner(path) {
+        if let Err(err) = verify_windows_private_owner(path) {
             if std::fs::symlink_metadata(path)
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             {
@@ -1117,7 +1222,7 @@ fn cleanup_retired_pobox_subdir_in_pobox_dir(
     #[cfg(not(unix))]
     let _ = uid_label;
     #[cfg(windows)]
-    crate::windows_acl::verify_windows_private_owner(&target_dir)
+    verify_windows_private_owner(&target_dir)
         .map_err(|err| CliError::Config(format!("{err:#}")))?;
 
     let mut first_refusal: Option<CliError> = None;
@@ -1325,7 +1430,7 @@ fn atomic_write_private_inner(
         let mut file = open_private_new_file(&tmp_path)?;
         #[cfg(windows)]
         {
-            crate::windows_acl::apply_windows_owner_only_dacl_file(&file)
+            apply_windows_owner_only_dacl_file(&file)
                 .map_err(|err| CliError::Config(err.to_string()))?;
         }
         file.write_all(bytes)?;
@@ -1409,7 +1514,7 @@ pub fn write_private_file_exclusive(target: &Path, bytes: &[u8]) -> Result<()> {
             }
         })?;
         let mut guard = PrivateTempFileGuard::new(target.to_path_buf());
-        crate::windows_acl::apply_windows_owner_only_dacl_file(&file)
+        apply_windows_owner_only_dacl_file(&file)
             .map_err(|err| CliError::Config(err.to_string()))?;
         let meta = file.metadata()?;
         check_not_symlink_or_reparse(target, &meta, "output file")?;
@@ -1590,7 +1695,7 @@ pub fn verify_regular_target_owner_nofollow(target: &Path) -> Result<()> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-                let expected_uid = crate::peer_uid::current_uid().map_err(CliError::Config)?;
+                let expected_uid = current_uid().map_err(CliError::Config)?;
                 if meta.uid() != expected_uid {
                     return Err(CliError::Config(format!(
                         "refusing to overwrite '{}' owned by UID {} (expected {expected_uid})",

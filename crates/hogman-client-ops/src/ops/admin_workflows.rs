@@ -16,18 +16,12 @@ use hogman_dag::{
 
 use crate::CliError;
 use crate::ops::directory::load_or_hydrate_directory;
-use crate::ops::host_shares::{
-    PublishHostShareOutcome, PublishHostShareRequest, PublishShareTarget, RemoveHostShareOutcome,
-    format_ct_log_visibility_notice, infer_publish_target, publish_host_share, remove_host_share,
-    should_emit_ct_log_notice_before_write,
-};
 use crate::ops::membership::{KickDeviceOutcome, kick_devices, kick_devices_checked};
 use crate::ops::pobox::{
     RecipientTarget, SendDirectOutcome, SendShoutOutcome, send_direct_envelope,
     send_shout_envelope, sync_direct_inbox, sync_shouts, sync_shouts_with_options,
 };
 use crate::ops::pobox_door::sweep_expired_doors;
-use crate::ops::resolve::PenTarget;
 use crate::ops::sync::{load_or_unwrap_verified_pen_gmk, sync_authority_state_from_registry};
 use crate::ops::{
     load_device_hybrid_kem, load_master_seed_readonly, resolve_pen, unix_now_secs,
@@ -258,99 +252,6 @@ pub async fn kick_member_for_pen(
         Some(handle),
         allow_insecure_http,
         owner_unlock_cache,
-    )
-    .await
-}
-
-/// Outcome of publishing a local share via [`publish_share_for_pen`].
-#[derive(Debug, Clone)]
-pub struct PublishShareForPenOutcome {
-    pub outcome: PublishHostShareOutcome,
-    pub ct_log_notice: Option<String>,
-}
-
-/// Publishes a local host share (`slug`, `raw_target`) on `pen_slug`, enforcing local-host status
-/// and returning any one-time CT log visibility notice.
-pub async fn publish_share_for_pen(
-    state_dir: &Path,
-    pen_slug: &str,
-    slug: String,
-    raw_target: &str,
-    allow_insecure_http: bool,
-) -> anyhow::Result<PublishShareForPenOutcome> {
-    let target = infer_publish_target(raw_target)?;
-    let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let hot = open_hot_keychain(state_dir)?;
-    let rec = resolve_pen(&store, pen_slug)?.clone();
-    let is_local_host = store
-        .load_pen_authority_log(&rec.group_id)
-        .ok()
-        .flatten()
-        .is_some_and(|st| st.is_host_active(&rec.device_pubkey));
-    if !is_local_host {
-        bail!(
-            "This device is not an active host server for '{}' — publish shares from a host device.",
-            rec.pen_slug
-        );
-    }
-
-    let emit_ct_notice = matches!(
-        target,
-        PublishShareTarget::Web { .. } | PublishShareTarget::Folder { .. }
-    ) && should_emit_ct_log_notice_before_write(&store, state_dir, &rec.group_id);
-
-    let out = publish_host_share(
-        &mut store,
-        &hot,
-        PublishHostShareRequest {
-            pen_target: PenTarget {
-                pen_slug: pen_slug.to_owned(),
-            },
-            slug,
-            target,
-            direct_only: false,
-            shares_file_override: None,
-            forbidden_self_ports: Vec::new(),
-            offline: false,
-            allow_insecure_http,
-        },
-    )
-    .await?;
-
-    let ct_log_notice = if emit_ct_notice && out.kind.requires_cert_grant() {
-        let _ = store.mutate_pen_atomic(&out.group_id, |r| {
-            r.ct_log_notice_shown = true;
-            Ok(())
-        });
-        Some(format_ct_log_visibility_notice(&out.fqdn))
-    } else {
-        None
-    };
-    Ok(PublishShareForPenOutcome {
-        outcome: out,
-        ct_log_notice,
-    })
-}
-
-/// Removes a locally hosted share `slug` on `pen_slug`.
-pub async fn remove_share_for_pen(
-    state_dir: &Path,
-    pen_slug: &str,
-    slug: &str,
-    allow_insecure_http: bool,
-) -> anyhow::Result<RemoveHostShareOutcome> {
-    let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let hot = open_hot_keychain(state_dir)?;
-    remove_host_share(
-        &mut store,
-        &hot,
-        &PenTarget {
-            pen_slug: pen_slug.to_owned(),
-        },
-        slug,
-        None,
-        false,
-        allow_insecure_http,
     )
     .await
 }

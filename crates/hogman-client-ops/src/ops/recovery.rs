@@ -37,9 +37,6 @@ use crate::state::{
 use super::directory::{
     generate_nonzero_member_id, generate_unique_member_id, publish_directory_with_state,
 };
-use super::host_shares::{
-    AutoRepublishHostSharesOutcome, auto_republish_local_host_shares_for_sync,
-};
 use super::membership::format_device_fingerprint;
 use super::sync_reconstruct::{
     decrypt_latest_directory, fetch_entry_checkpoint_pairs, map_canonical_cbor_upgrade_error,
@@ -285,6 +282,18 @@ impl RecoverRotateOwnerPlan {
             staged_resume: self.staged_resume.clone(),
         })
     }
+}
+
+/// Post-rotation context returned by `*_core` recovery entrypoints before clearing staged
+/// recovery state so desktop callers (`hogman-host-ops`) can run immediate local host-share
+/// republish before calling [`clear_staged_recovery`].
+#[derive(Debug)]
+pub struct RecoveryPostRepublishContext {
+    pub group_id: GroupId,
+    pub state: AuthorityState,
+    pub registry_url: Url,
+    pub allow_insecure_http: bool,
+    pub should_republish_local_host_shares: bool,
 }
 
 /// Result of executing forward-only `RotateOwner` ownership recovery (`hogman pen recover`),
@@ -1981,19 +1990,18 @@ pub async fn execute_recover_rotate_owner(
     .await
 }
 
-/// Executes a previously previewed [`RecoverRotateOwnerPlan`] with full D-134 options:
-/// confirmed surviving hosts for immediate 90-day `CertGrant` re-issuance and share
-/// preservation, optional blank-machine `AddDevice` enrollment, optional password-sealed
-/// `HGO1` owner vault, crash-resumable staged continuation state, and immediate local host
-/// share republish.
-pub async fn execute_recover_rotate_owner_with_options(
+/// Core D-134 recovery executor returning both [`RecoverRotateOwnerOutcome`] and
+/// [`RecoveryPostRepublishContext`] BEFORE calling [`clear_staged_recovery`], allowing desktop
+/// callers (`hogman-host-ops`) to immediately republish local host shares before wiping staged
+/// continuation state.
+pub async fn execute_recover_rotate_owner_with_options_core(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
     owner: &dyn OwnerKeyVaultStore,
     phrase: &RecoveryPhrase,
     plan: RecoverRotateOwnerPlan,
     opts: RecoveryExecuteOptions,
-) -> anyhow::Result<RecoverRotateOwnerOutcome> {
+) -> anyhow::Result<(RecoverRotateOwnerOutcome, RecoveryPostRepublishContext)> {
     if let Some(staged) = plan.staged_resume.clone() {
         return Box::pin(resume_staged_recovery_inner(
             store,
@@ -2013,7 +2021,31 @@ pub async fn execute_recover_rotate_owner_with_options(
         store, hot, owner, phrase, plan, opts,
     ))
     .await?;
-    Box::pin(finish_post_rotation_steps(store, hot, owner, phase1, false)).await
+    Box::pin(finish_post_rotation_steps_core(
+        store, hot, owner, phase1, false,
+    ))
+    .await
+}
+
+/// Executes a previously previewed [`RecoverRotateOwnerPlan`] with full D-134 options:
+/// confirmed surviving hosts for immediate `CertGrant` re-issuance and share
+/// preservation, optional blank-machine `AddDevice` enrollment, optional password-sealed
+/// `HGO1` owner vault, and crash-resumable staged continuation state (mobile-clean, without
+/// desktop local host-share republish; desktop callers use `hogman_host_ops`).
+pub async fn execute_recover_rotate_owner_with_options(
+    store: &mut ClientStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
+    phrase: &RecoveryPhrase,
+    plan: RecoverRotateOwnerPlan,
+    opts: RecoveryExecuteOptions,
+) -> anyhow::Result<RecoverRotateOwnerOutcome> {
+    let (outcome, ctx) = Box::pin(execute_recover_rotate_owner_with_options_core(
+        store, hot, owner, phrase, plan, opts,
+    ))
+    .await?;
+    clear_staged_recovery(store.root_dir(), &ctx.group_id)?;
+    Ok(outcome)
 }
 
 /// Test-only crash seam: commits `RotateOwner` (seq `N`), promotes replacement owner keys and
@@ -2040,9 +2072,10 @@ pub async fn execute_recover_rotate_owner_phase1_only(
     ))
 }
 
-/// Explicitly resumes an interrupted staged recovery from `<state_dir>/pending/<group_id>-recover.json`
-/// after `RotateOwner` (seq `N`) already landed on the registry (`D-134`).
-pub async fn resume_staged_recovery(
+/// Core staged-recovery resume returning [`RecoveryPostRepublishContext`] BEFORE calling
+/// [`clear_staged_recovery`] so desktop callers (`hogman-host-ops`) can republish local host
+/// shares first.
+pub async fn resume_staged_recovery_core(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
     owner: &dyn OwnerKeyVaultStore,
@@ -2050,7 +2083,7 @@ pub async fn resume_staged_recovery(
     group_id: GroupId,
     seal_password: Option<&str>,
     allow_insecure_http: bool,
-) -> anyhow::Result<RecoverRotateOwnerOutcome> {
+) -> anyhow::Result<(RecoverRotateOwnerOutcome, RecoveryPostRepublishContext)> {
     let staged = load_staged_recovery(store.root_dir(), &group_id)?.ok_or_else(|| {
         anyhow::anyhow!(
             "no staged recovery continuation state found for pen {}",
@@ -2085,6 +2118,31 @@ pub async fn resume_staged_recovery(
         allow_insecure_http,
     ))
     .await
+}
+
+/// Explicitly resumes an interrupted staged recovery from `<state_dir>/pending/<group_id>-recover.json`
+/// after `RotateOwner` (seq `N`) already landed on the registry (`D-134`).
+pub async fn resume_staged_recovery(
+    store: &mut ClientStore,
+    hot: &dyn HotKeychainStore,
+    owner: &dyn OwnerKeyVaultStore,
+    phrase: &RecoveryPhrase,
+    group_id: GroupId,
+    seal_password: Option<&str>,
+    allow_insecure_http: bool,
+) -> anyhow::Result<RecoverRotateOwnerOutcome> {
+    let (outcome, ctx) = Box::pin(resume_staged_recovery_core(
+        store,
+        hot,
+        owner,
+        phrase,
+        group_id,
+        seal_password,
+        allow_insecure_http,
+    ))
+    .await?;
+    clear_staged_recovery(store.root_dir(), &ctx.group_id)?;
+    Ok(outcome)
 }
 
 struct Phase1Completed {
@@ -2686,7 +2744,7 @@ async fn resume_staged_recovery_inner(
     seal_password: Option<&str>,
     offline: bool,
     allow_insecure_http: bool,
-) -> anyhow::Result<RecoverRotateOwnerOutcome> {
+) -> anyhow::Result<(RecoverRotateOwnerOutcome, RecoveryPostRepublishContext)> {
     if state.owner_epoch() != staged.target_owner_epoch {
         bail!(
             "cannot resume staged recovery for pen '{}': staged target_owner_epoch {} != live authority owner_epoch {}",
@@ -2902,16 +2960,19 @@ async fn resume_staged_recovery_inner(
         handles_exhausted_at_unix,
     };
 
-    Box::pin(finish_post_rotation_steps(store, hot, owner, phase1, true)).await
+    Box::pin(finish_post_rotation_steps_core(
+        store, hot, owner, phase1, true,
+    ))
+    .await
 }
 
-async fn finish_post_rotation_steps(
+async fn finish_post_rotation_steps_core(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
     owner: &dyn OwnerKeyVaultStore,
     phase1: Phase1Completed,
     resumed_from_staged_recovery: bool,
-) -> anyhow::Result<RecoverRotateOwnerOutcome> {
+) -> anyhow::Result<(RecoverRotateOwnerOutcome, RecoveryPostRepublishContext)> {
     let Phase1Completed {
         staged,
         mut state,
@@ -3204,54 +3265,25 @@ async fn finish_post_rotation_steps(
         });
     }
 
-    // Step 4: If local device is an active confirmed host, immediately republish local shares/streams
-    // so they appear at `gmk_epoch + 1` right away!
-    let mut local_host_shares_republished = false;
-    if !offline {
+    // Step 4 context: determine whether the local device is an active confirmed host so
+    // desktop callers (`hogman-host-ops`) can immediately republish local shares/streams before
+    // clearing staged recovery state.
+    let should_republish_local_host_shares = if !offline {
         let local_pk = store.get_pen(&group_id).map(|r| r.device_pubkey);
-        let local_is_confirmed_host = local_pk.is_some_and(|pk| {
+        local_pk.is_some_and(|pk| {
             state.is_host_active(&pk)
                 && (staged.confirmed_surviving_hosts.contains(&pk)
                     || (blank_machine_enrolled_device == Some(pk)))
-        });
-        if local_is_confirmed_host {
-            let proxy =
-                crate::config::load_configured_proxy(store.root_dir(), allow_insecure_http)
-                    .ok()
-                    .flatten();
-            match Box::pin(auto_republish_local_host_shares_for_sync(
-                store,
-                hot,
-                &state,
-                &staged.registry_url,
-                proxy.as_ref(),
-                allow_insecure_http,
-            ))
-            .await
-            {
-                Ok(AutoRepublishHostSharesOutcome::Republished { .. }) => {
-                    local_host_shares_republished = true;
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        group_id = %group_id.to_hex(),
-                        %err,
-                        "immediate post-recovery local host share republish failed; daemon sync will retry"
-                    );
-                }
-            }
-        }
-    }
-
-    // Step 5: Clear staged continuation state cleanly!
-    clear_staged_recovery(store.root_dir(), &group_id)?;
+        })
+    } else {
+        false
+    };
 
     let kept_devices: Vec<Ed25519PublicKey> = state.active_devices().keys().copied().collect();
     let stripped_relay_overrides = !staged.stripped_relay_urls.is_empty();
     let stripped_directory_shares = final_dir.stripped_share_names.len();
 
-    Ok(RecoverRotateOwnerOutcome {
+    let outcome = RecoverRotateOwnerOutcome {
         group_id,
         pen_slug: staged.pen_slug,
         previous_owner_epoch: prev_owner_epoch,
@@ -3279,7 +3311,7 @@ async fn finish_post_rotation_steps(
         local_device_survives,
         blank_machine_enrolled_device,
         blank_machine_add_device_seq,
-        local_host_shares_republished,
+        local_host_shares_republished: false,
         resumed_from_staged_recovery,
         degraded_pubkey_only: staged.degraded_pubkey_only,
         retired_handles_cleared: if staged.clear_retired_handles {
@@ -3291,7 +3323,17 @@ async fn finish_post_rotation_steps(
             && handles_exhausted_at_unix.is_some(),
         registry_synced,
         owner_key_custody,
-    })
+    };
+
+    let ctx = RecoveryPostRepublishContext {
+        group_id,
+        state,
+        registry_url: staged.registry_url,
+        allow_insecure_http,
+        should_republish_local_host_shares,
+    };
+
+    Ok((outcome, ctx))
 }
 
 /// Plans and executes a full forward-only `RotateOwner` recovery transition for `pen_slug` using

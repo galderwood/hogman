@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use hogman_client_core::ipc_transport::default_ipc_socket_path;
+use hogman_desktop_platform::ipc_transport::default_ipc_socket_path;
 use hogman_client_core::registry_client::RegistryClient;
 use hogman_client_core::state::{
     ClientStore, HotKeySlot, HotKeychainStore, KeySyncPolicy, PenClientRecord, open_hot_keychain,

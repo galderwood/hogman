@@ -1034,7 +1034,7 @@ impl ValidatedAuthorityCache {
                 }
             };
 
-            let expected_uid = match crate::peer_uid::current_uid() {
+            let expected_uid = match super::fs_security::current_uid() {
                 Ok(uid) => uid,
                 Err(_) => {
                     self.evict(&rec.group_id);

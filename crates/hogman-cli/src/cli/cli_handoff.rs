@@ -173,13 +173,13 @@ fn build_handoff_router(state: HandoffState) -> Router {
 }
 
 #[cfg(all(test, unix))]
-pub(crate) use hogman_client_core::browser_open::check_browser_launcher_status;
+pub(crate) use hogman_desktop_platform::browser_open::check_browser_launcher_status;
 #[cfg(test)]
-pub(crate) use hogman_client_core::browser_open::{
+pub(crate) use hogman_desktop_platform::browser_open::{
     linux_browser_open_command, macos_browser_open_command, open_url_in_browser_nonblocking,
     windows_browser_open_command,
 };
-pub(crate) use hogman_client_core::browser_open::{open_url_in_browser, should_open_cli_browser};
+pub(crate) use hogman_desktop_platform::browser_open::{open_url_in_browser, should_open_cli_browser};
 
 /// Builds the `GET <signup_url>/cli?port=<u16>&state=<hex32>` URL strictly bound to `127.0.0.1:<port>`.
 pub fn build_cli_handoff_url(signup_url: &Url, port: u16, state_hex: &str) -> anyhow::Result<Url> {

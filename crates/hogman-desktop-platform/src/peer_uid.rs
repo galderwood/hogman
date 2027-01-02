@@ -32,67 +32,9 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::OnceLock;
 
+pub use hogman_client_core::state::current_uid;
 pub use hogman_net::target_validation::unmap_ip;
-
-/// Returns the current process's effective Unix UID using zero `unsafe` code,
-/// cached in a process-wide [`OnceLock`].
-pub fn current_uid() -> Result<u32, String> {
-    static CACHED_UID: OnceLock<u32> = OnceLock::new();
-    if let Some(&uid) = CACHED_UID.get() {
-        return Ok(uid);
-    }
-
-    #[cfg(target_os = "linux")]
-    let uid = {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status")
-            && let Some(euid) = status.lines().find_map(|line| {
-                let rest = line.strip_prefix("Uid:")?;
-                let mut cols = rest.split_whitespace();
-                let _real = cols.next()?;
-                let eff = cols.next()?;
-                eff.parse::<u32>().ok()
-            })
-        {
-            euid
-        } else {
-            std::fs::metadata("/proc/self")
-                .map_err(|err| format!("failed reading /proc/self UID: {err}"))?
-                .uid()
-        }
-    };
-
-    #[cfg(target_os = "macos")]
-    let uid = hogman_darwin_proc::effective_uid();
-
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-    let uid = {
-        let out = std::process::Command::new("/usr/bin/id")
-            .arg("-u")
-            .output()
-            .map_err(|err| format!("failed executing /usr/bin/id -u: {err}"))?;
-        if !out.status.success() {
-            return Err(format!("/usr/bin/id -u exited with status {}", out.status));
-        }
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<u32>()
-            .map_err(|err| format!("invalid UID returned by /usr/bin/id -u: {err}"))?
-    };
-
-    #[cfg(not(unix))]
-    {
-        Err("loopback peer UID verification is unsupported on this OS".to_owned())
-    }
-
-    #[cfg(unix)]
-    {
-        let _ = CACHED_UID.set(uid);
-        Ok(uid)
-    }
-}
 
 /// Validates that `peer` and `local` are concrete loopback TCP endpoints of the same IP
 /// family with non-zero ports and returns `(peer_ip, peer_port, server_ip, server_port)`.

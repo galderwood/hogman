@@ -70,13 +70,13 @@ pub fn validate_windows_pipe_name(pipe_name: &str) -> Result<(), NativeHostError
 }
 
 #[cfg(unix)]
-pub use hogman_client_core::unix_sock::current_effective_uid;
+pub use hogman_desktop_platform::unix_sock::current_effective_uid;
 
 /// Verifies that `socket_path` is an authentic owner-only (`0600`) local Unix domain
 /// socket belonging to the current effective UID (never a symlink or group/world-accessible).
 #[cfg(unix)]
 pub fn verify_unix_socket_ownership(socket_path: &Path) -> Result<u32, NativeHostError> {
-    Ok(hogman_client_core::unix_sock::verify_unix_socket_ownership(
+    Ok(hogman_desktop_platform::unix_sock::verify_unix_socket_ownership(
         socket_path,
     )?)
 }
@@ -302,7 +302,7 @@ impl DaemonSnapshotSource for UnixSocketSnapshotSource {
 pub(crate) fn bind_hardened_unix_listener(
     socket_path: &Path,
 ) -> Result<(tokio::net::UnixListener, u32), NativeHostError> {
-    Ok(hogman_client_core::unix_sock::bind_hardened_unix_listener(
+    Ok(hogman_desktop_platform::unix_sock::bind_hardened_unix_listener(
         socket_path,
     )?)
 }

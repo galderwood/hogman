@@ -2621,7 +2621,7 @@ fn live_windows_legacy_plaintext_one_time_migration_stray_temp_dacl_and_readonly
             "migrated DPAPI file '{}' must not leak plaintext",
             slot.slot_id()
         );
-        crate::windows_acl::verify_windows_owner_only_dacl(&path)
+        super::fs_security::verify_windows_owner_only_dacl(&path)
             .expect("migrated HGDP1 file must pass Windows protected DACL verification");
     }
     assert!(
@@ -2672,9 +2672,9 @@ fn live_windows_long_path_over_260_atomic_write_and_dacl_verify() {
     super::fs_security::atomic_write_private(&long_file, payload)
         .expect("atomic_write_private must succeed on >260-char Windows path");
     assert_eq!(std::fs::read(&long_file).unwrap(), payload);
-    crate::windows_acl::verify_windows_owner_only_dacl(&long_file)
+    super::fs_security::verify_windows_owner_only_dacl(&long_file)
         .expect("verify_windows_owner_only_dacl must succeed on >260-char Windows file");
-    crate::windows_acl::verify_windows_owner_only_dacl(&deep_dir)
+    super::fs_security::verify_windows_owner_only_dacl(&deep_dir)
         .expect("verify_windows_owner_only_dacl must succeed on >260-char Windows dir");
 
     // Overwriting an existing >260-char private file also succeeds cleanly.
@@ -2682,7 +2682,7 @@ fn live_windows_long_path_over_260_atomic_write_and_dacl_verify() {
     super::fs_security::atomic_write_private(&long_file, payload2)
         .expect("atomic_write_private overwrite must succeed on >260-char Windows path");
     assert_eq!(std::fs::read(&long_file).unwrap(), payload2);
-    crate::windows_acl::verify_windows_owner_only_dacl(&long_file)
+    super::fs_security::verify_windows_owner_only_dacl(&long_file)
         .expect("verify_windows_owner_only_dacl must pass after overwrite");
 }
 
@@ -2698,11 +2698,19 @@ fn rt15_client_core_crate_boundary_excludes_owner_keys_and_cold_deps() {
         return;
     };
 
-    // 1. Direct dependencies in Cargo.lock & Cargo.toml must exclude all cold/UI/server/AEAD crates.
+    // 1. Direct dependencies in Cargo.lock & Cargo.toml must exclude all cold/UI/server/desktop crates.
     let forbidden_direct = [
         "hogman-owner-keys",
         "argon2",
         "chacha20poly1305",
+        "hogman-desktop-platform",
+        "hogman-host-ops",
+        "hogman-darwin-proc",
+        "socket2",
+        "hogman-daemon",
+        "hogman-api-server",
+        "hogman-send",
+        "hogman-tui",
         "hogman-hostd",
         "hogman-acme",
         "hogman-cli",
@@ -2717,9 +2725,23 @@ fn rt15_client_core_crate_boundary_excludes_owner_keys_and_cold_deps() {
     graph.assert_forbidden_direct("hogman-client-core", &forbidden_direct);
     LockGraph::assert_forbidden_in_cargo_toml(manifest_dir, &forbidden_direct);
 
-    // 2. Full transitive closure in Cargo.lock must exclude owner-keys, KDF, hostd, acme, UI, and axum.
+    // 2. Strict transitive workspace-crate allowlist (`hogman-win-proc` is strictly
+    //    `[target.'cfg(windows)'.dependencies]`; `netwatch` via `[patch.crates-io]` in `hogman-net`).
+    graph.assert_workspace_allowlist(
+        "hogman-client-core",
+        &[
+            "hogman-client-core",
+            "hogman-dag",
+            "hogman-net",
+            "hogman-win-proc",
+            "netwatch",
+        ],
+    );
+
+    // 3. Full transitive closure in Cargo.lock must exclude owner-keys, KDF, hostd, acme, desktop, UI, and axum.
     //    (Note: `hogman-dag` uses `chacha20poly1305` for DAG directory/host-shares/GMK encryption,
-    //    and `hogman-net` uses `iroh`; direct non-dependence on both is enforced above.)
+    //    `hogman-net` uses `iroh`, and `tokio`/`noq`/`hyper-util`/`hogman-net` pull `socket2`
+    //    transitively; direct non-dependence on all three is enforced above and in `src/`.)
     let visited = graph.transitive_closure("hogman-client-core");
     assert!(
         visited.len() > 10,
@@ -2730,6 +2752,13 @@ fn rt15_client_core_crate_boundary_excludes_owner_keys_and_cold_deps() {
     let forbidden_transitive = [
         "hogman-owner-keys",
         "argon2",
+        "hogman-desktop-platform",
+        "hogman-host-ops",
+        "hogman-darwin-proc",
+        "hogman-daemon",
+        "hogman-api-server",
+        "hogman-send",
+        "hogman-tui",
         "hogman-hostd",
         "hogman-acme",
         "hogman-cli",
@@ -2742,7 +2771,8 @@ fn rt15_client_core_crate_boundary_excludes_owner_keys_and_cold_deps() {
     ];
     graph.assert_forbidden_transitive("hogman-client-core", &forbidden_transitive);
 
-    // 3. Production source audit inside hogman-client-core/src: zero cold owner-key or UI/hostd symbols.
+    // 4. Production source audit inside hogman-client-core/src: zero cold owner-key, desktop-only,
+    //    subprocess, or UI/hostd symbols.
     let forbidden_src_tokens = [
         "hogman_owner_keys",
         "argon2",
@@ -2753,10 +2783,13 @@ fn rt15_client_core_crate_boundary_excludes_owner_keys_and_cold_deps() {
         "HGO1_VAULT_MAGIC",
         "hogman_hostd",
         "hogman_acme",
+        "hogman_darwin_proc",
+        "socket2",
         "ratatui",
         "crossterm",
         "axum",
     ];
+    let forbidden_src_substrings = ["std::process::Command", "tokio::process"];
     let mut stack = vec![manifest_dir.join("src")];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).expect("read_dir src") {
@@ -2777,6 +2810,14 @@ fn rt15_client_core_crate_boundary_excludes_owner_keys_and_cold_deps() {
                     .map_or(raw.as_str(), |idx| &raw[..idx]);
                 for (line_idx, raw_line) in prod.lines().enumerate() {
                     let code_part = raw_line.split("//").next().unwrap_or("");
+                    for sub in forbidden_src_substrings {
+                        assert!(
+                            !code_part.contains(sub),
+                            "RT-15 source-boundary violation: {}:{} references forbidden desktop/subprocess token '{sub}'",
+                            path.display(),
+                            line_idx + 1
+                        );
+                    }
                     for ident in code_part
                         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                         .filter(|s| !s.is_empty())
@@ -2976,22 +3017,6 @@ fn cleanup_retired_wakes_file_zero_wipes_regular_refuses_symlink_and_ignores_mis
         "directory named wakes.json must be refused"
     );
     assert!(wakes_path.is_dir());
-
-    // 5. Pure-Rust Windows private owner SDDL check (runs on all platforms).
-    const OWNER_SID: &str = "S-1-5-21-1000-2000-3000-1001";
-    crate::windows_acl::verify_windows_private_owner_sddl(
-        &format!("O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})"),
-        OWNER_SID,
-    )
-    .expect("owner-owned SDDL must pass");
-    assert!(
-        crate::windows_acl::verify_windows_private_owner_sddl(
-            "O:S-1-5-21-999-888-777-1002D:P(A;;FA;;;S-1-5-21-999-888-777-1002)",
-            OWNER_SID,
-        )
-        .is_err(),
-        "foreign owner SID must be refused"
-    );
 }
 
 #[test]

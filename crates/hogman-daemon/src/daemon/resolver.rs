@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock};
 
 use url::Url;
 
-use hogman_client_core::ephemeral_stream::VerifiedRemotePeer;
+use hogman_desktop_platform::ephemeral_stream::VerifiedRemotePeer;
 use hogman_dag::names::ShareLabel;
 use hogman_dag::{
     AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey,

@@ -1511,6 +1511,7 @@ dependencies = [
  "hex",
  "hogman-client-core",
  "hogman-dag",
+ "hogman-desktop-platform",
  "hogman-net",
  "http",
  "http-body-util",
@@ -1545,6 +1546,8 @@ dependencies = [
  "hogman-client-ops",
  "hogman-daemon",
  "hogman-dag",
+ "hogman-desktop-platform",
+ "hogman-host-ops",
  "hogman-hostd",
  "hogman-net",
  "hogman-owner-keys",
@@ -1587,7 +1590,6 @@ dependencies = [
  "data-encoding",
  "hex",
  "hogman-dag",
- "hogman-darwin-proc",
  "hogman-net",
  "hogman-win-proc",
  "http",
@@ -1596,11 +1598,11 @@ dependencies = [
  "rand 0.10.5",
  "rcgen",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
- "socket2",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
@@ -1621,15 +1623,12 @@ dependencies = [
  "chacha20poly1305",
  "ciborium",
  "hex",
- "hogman-acme",
  "hogman-client-core",
  "hogman-dag",
- "hogman-hostd",
  "hogman-net",
  "hogman-owner-keys",
  "hogman-test-support",
  "http",
- "libc",
  "rand 0.10.5",
  "serde",
  "serde_json",
@@ -1662,6 +1661,8 @@ dependencies = [
  "hogman-client-core",
  "hogman-client-ops",
  "hogman-dag",
+ "hogman-desktop-platform",
+ "hogman-host-ops",
  "hogman-hostd",
  "hogman-net",
  "hogman-owner-keys",
@@ -1715,6 +1716,51 @@ name = "hogman-darwin-proc"
 version = "0.2.19"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "hogman-desktop-platform"
+version = "0.2.19"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "data-encoding",
+ "hex",
+ "hogman-client-core",
+ "hogman-dag",
+ "hogman-darwin-proc",
+ "hogman-net",
+ "hogman-win-proc",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "hogman-host-ops"
+version = "0.2.19"
+dependencies = [
+ "anyhow",
+ "axum",
+ "blake3",
+ "hogman-client-core",
+ "hogman-client-ops",
+ "hogman-dag",
+ "hogman-desktop-platform",
+ "hogman-hostd",
+ "hogman-net",
+ "hogman-owner-keys",
+ "hogman-test-support",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -1817,6 +1863,7 @@ dependencies = [
  "hogman-client-core",
  "hogman-dag",
  "hogman-darwin-proc",
+ "hogman-desktop-platform",
  "hogman-win-proc",
  "rand 0.10.5",
  "rustix",
@@ -1867,6 +1914,8 @@ dependencies = [
  "hogman-client-ops",
  "hogman-daemon",
  "hogman-dag",
+ "hogman-desktop-platform",
+ "hogman-host-ops",
  "hogman-owner-keys",
  "hogman-test-support",
  "jiff",

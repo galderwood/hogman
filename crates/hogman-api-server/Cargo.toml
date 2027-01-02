@@ -15,9 +15,9 @@ workspace = true
 # directly from `hogman_client_core::dev_guard::IS_DEV_CLIENT`.
 #
 # Hard `RT-15` Cargo boundary (`#5608`): depends ONLY on `{hogman-dag, hogman-net,
-# hogman-client-core}` among workspace crates — strictly zero `hogman-owner-keys`, zero
-# `argon2`, zero `hogman-client-ops`, zero `hogman-daemon`, zero `hogman-hostd`, zero
-# `hogman-cli`, and zero `hogman-test-support`.
+# hogman-client-core, hogman-desktop-platform}` among workspace crates — strictly zero
+# `hogman-owner-keys`, zero `argon2`, zero `hogman-client-ops`, zero `hogman-host-ops`,
+# zero `hogman-daemon`, zero `hogman-hostd`, zero `hogman-cli`, and zero `hogman-test-support`.
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
@@ -25,6 +25,7 @@ data-encoding.workspace = true
 hex.workspace = true
 hogman-client-core.workspace = true
 hogman-dag.workspace = true
+hogman-desktop-platform.workspace = true
 hogman-net.workspace = true
 http.workspace = true
 http-body-util.workspace = true

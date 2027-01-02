@@ -40,7 +40,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use hogman_client_core::ephemeral_stream::VerifiedRemotePeer;
+use hogman_desktop_platform::ephemeral_stream::VerifiedRemotePeer;
 use hogman_dag::{ALPN_STREAM, ALPN_WEB, Ed25519PublicKey, GroupId};
 use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, HOSTD_CLOSE_CODE_REVOKED};
 use hogman_hostd::{DEFAULT_MAX_INBOUND_CONNECTIONS, HostdServer};

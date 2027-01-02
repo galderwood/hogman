@@ -1,51 +1,26 @@
-//! Hogman V2 hot-only client core library:
+//! Hogman V2 mobile-clean hot-only client core library:
 //! - Hardened local client state, authority log verification, PO Box persistence,
 //!   and hot daemon/device keychain (`state`) — strictly zero cold `sk_owner` / `HGO1` / `argon2`
 //! - User configuration (`config`), upstream HTTPS registry client (`registry_client`)
-//! - Cross-process exclusive `daemon.lock` and rotating secret-scrubbing `daemon.log` (`lock_log`)
-//! - Pure-safe loopback peer UID/SID verification (`peer_uid`), exclusive loopback socket binds
-//!   (`net_bind`), static 1-line PAC generation (`pac`), Windows SDDL/ACL verifier (`windows_acl`),
-//!   and compile-time `dev-client` (`hogman-dev`) isolation guards (`dev_guard`).
+//! - Share, certificate status, and PO Box query helpers (`share_query`, `cert_status`,
+//!   `pobox_query`)
+//! - Compile-time `dev-client` (`hogman-dev`) isolation guards (`dev_guard`).
 
 #![forbid(unsafe_code)]
 
-pub mod app_msg;
-pub mod browser_open;
 pub mod cert_status;
 pub mod config;
 pub mod dev_guard;
-pub mod ephemeral_stream;
-pub mod ipc_transport;
-pub mod lock_log;
-pub mod net_bind;
-pub mod pac;
-pub mod peer_uid;
 pub mod pobox_query;
 pub mod registry_client;
 pub mod share_query;
 pub mod state;
-pub mod unix_sock;
-pub mod win_pipe_frame;
-pub mod windows_acl;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hogman_dag::is_forbidden_display_char;
 use thiserror::Error;
 use url::Url;
-
-static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// Returns `true` while the interactive VT100 TUI owns the alternate screen.
-pub fn is_tui_active() -> bool {
-    TUI_ACTIVE.load(Ordering::Acquire)
-}
-
-/// Sets whether the interactive VT100 TUI currently owns the alternate screen.
-pub fn set_tui_active(active: bool) {
-    TUI_ACTIVE.store(active, Ordering::Release);
-}
 
 /// Crate semantic version.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");

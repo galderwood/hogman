@@ -52,11 +52,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use hogman_api_server::api_traits::ApiPoboxSender;
-use hogman_client_core::ephemeral_stream::{
+use hogman_desktop_platform::ephemeral_stream::{
     EPHEMERAL_STREAM_DEFAULT_TTL_SECS, EPHEMERAL_STREAM_MAX_CONNECTIONS_CAP,
     EPHEMERAL_STREAM_MAX_TTL_SECS, EPHEMERAL_STREAM_MIN_TTL_SECS,
 };
-use hogman_client_core::ipc_transport::local_ipc_stream_framing;
+use hogman_desktop_platform::ipc_transport::local_ipc_stream_framing;
 use hogman_client_core::pobox_query::RecipientTarget;
 use hogman_dag::names::validate_pen_slug;
 use hogman_dag::pobox::{MAX_DIRECT_ENVELOPE_BYTES, validate_app_namespace};
@@ -5557,7 +5557,7 @@ mod tests {
 
     #[tokio::test]
     async fn ipc_ephemeral_stream_non_host_listen_dial_multi_and_raii_drop() {
-        use hogman_client_core::ephemeral_stream::{
+        use hogman_desktop_platform::ephemeral_stream::{
             EphemeralDialParams, EphemeralListenParams, EphemeralStreamClientError,
             ephemeral_stream_accept, ephemeral_stream_dial, ephemeral_stream_listen_multi,
             ephemeral_stream_listen_once,

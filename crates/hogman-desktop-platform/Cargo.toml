@@ -1,0 +1,40 @@
+[package]
+name = "hogman-desktop-platform"
+description = "Hogman V2 hot-only desktop platform utilities: IPC sockets, loopback peer verification, PAC, Windows ACL/SDDL, daemon lock/log, browser launcher, and per-user background services"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Strictly NO `dev-client` feature (`RT-12a` / `D-117`) and NO `test-support` feature.
+# Hard `RT-15` hot-only boundary: strictly zero `hogman-owner-keys`, `argon2`, `hogman-client-ops`,
+# `hogman-host-ops`, `hogman-hostd`, `hogman-acme`, `hogman-daemon`, `hogman-cli`, `hogman-tui`,
+# or `reqwest`.
+[dependencies]
+anyhow.workspace = true
+aws-lc-rs.workspace = true
+data-encoding.workspace = true
+hex.workspace = true
+hogman-client-core.workspace = true
+hogman-dag.workspace = true
+hogman-net.workspace = true
+hogman-win-proc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "fs"] }
+tracing.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+hogman-darwin-proc.workspace = true
+
+[dev-dependencies]
+hogman-dag = { workspace = true, features = ["test-support"] }
+rand.workspace = true

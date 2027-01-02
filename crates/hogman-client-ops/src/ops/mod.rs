@@ -5,7 +5,6 @@ mod admin_workflows;
 mod cert_grants;
 mod cert_status;
 mod directory;
-mod host_shares;
 mod membership;
 mod pen_lifecycle;
 mod pen_wipe;
@@ -15,7 +14,6 @@ mod recovery;
 mod resolve;
 mod server;
 mod share_resolve;
-mod share_target_validation;
 mod sync;
 mod sync_reconstruct;
 
@@ -41,11 +39,10 @@ use crate::state::{
 };
 
 pub use admin_workflows::{
-    OwnerVaultUnlockError, PenInboxSyncOutcome, PublishShareForPenOutcome, SendDmForPenOutcome,
-    SendShoutForPenOutcome, check_authority_state_mutable, check_pen_record_mutable,
-    kick_device_for_pen, kick_member_for_pen, publish_share_for_pen, remove_share_for_pen,
-    send_dm_for_pen, send_shout_for_pen, sync_pen_inbox, sync_pen_inbox_envelopes,
-    unlock_owner_vault_into_cache,
+    OwnerVaultUnlockError, PenInboxSyncOutcome, SendDmForPenOutcome, SendShoutForPenOutcome,
+    check_authority_state_mutable, check_pen_record_mutable, kick_device_for_pen,
+    kick_member_for_pen, send_dm_for_pen, send_shout_for_pen, sync_pen_inbox,
+    sync_pen_inbox_envelopes, unlock_owner_vault_into_cache,
 };
 pub use cert_grants::{
     IssueCertGrantOutcome, IssueGrantTargetPreview, LegacyCertGrantMigrationOutcome,
@@ -67,28 +64,8 @@ pub use directory::{
     plan_restore_member, publish_directory, reconcile_retired_handles_with_state, remove_share,
     rename_member, restore_member, set_pen_members_can_host, set_pen_relays,
 };
-pub use host_shares::{
-    AutoRepublishHostSharesOutcome, AutoRepublishHostSharesPlan, HostSharesCasToken,
-    PreparedAutoRepublishHostShares, PreparedHostSharesOutcome, PreparedHostSharesTx,
-    PublishHostShareOutcome, PublishHostShareRequest, PublishHostStreamOutcome,
-    PublishHostStreamRequest, PublishShareTarget, RemoveHostShareOutcome, RemoveHostStreamOutcome,
-    apply_host_shares_tx_pins, auto_republish_local_host_shares_for_sync,
-    build_merged_host_share_entries, commit_auto_republish_local_host_shares,
-    commit_host_shares_tx_record, compute_host_share_entries_hash, default_shares_file_path,
-    emit_ct_log_notice_once, format_ct_log_visibility_notice, infer_publish_target,
-    infer_publish_target_with_base_dir, load_verified_host_context_hot_only,
-    next_host_shares_seq_for_record, prepare_auto_republish_local_host_shares,
-    prepare_host_shares_tx, publish_host_share, publish_host_stream_service,
-    publish_host_stream_service_with_validator, remove_host_share, remove_host_stream_service,
-    restore_host_streams_file, should_emit_ct_log_notice_before_write,
-    validate_and_advance_host_shares_record,
-};
 pub use hogman_client_core::dev_guard::DEFAULT_ACME_NS1_URL;
-pub use hogman_hostd::config::{
-    LOCAL_STREAMS_FILE_VERSION, LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile,
-    MAX_LOCAL_STREAMS_FILE_BYTES, MAX_PERSISTENT_STREAMS_PER_PEN, MAX_STREAM_ALLOWED_PEERS,
-    default_streams_file_path,
-};
+pub use hogman_client_core::share_query::default_shares_file_path;
 pub use membership::{
     KickDeviceOutcome, PreparedKickState, format_device_fingerprint, kick_device, kick_devices,
     kick_devices_checked, prepare_kick_state_with_owner_info,
@@ -106,11 +83,13 @@ pub use recovery::execute_recover_rotate_owner_phase1_only;
 pub use recovery::{
     BlankMachineEnrollConfig, RecoverRotateOwnerOutcome, RecoverRotateOwnerPlan,
     RecoveryDeviceRiskFlag, RecoveryDeviceSummary, RecoveryExecuteOptions,
-    RecoveryRevocationPolicy, ReissuedHostGrant, StagedRecoveryState, clear_staged_recovery,
-    execute_recover_rotate_owner, execute_recover_rotate_owner_with_options, load_staged_recovery,
+    RecoveryPostRepublishContext, RecoveryRevocationPolicy, ReissuedHostGrant, StagedRecoveryState,
+    clear_staged_recovery, execute_recover_rotate_owner, execute_recover_rotate_owner_with_options,
+    execute_recover_rotate_owner_with_options_core, load_staged_recovery,
     mint_freshness_attestation_for_state, plan_blank_machine_recovery, plan_recover_rotate_owner,
     plan_recover_rotate_owner_with_options, recover_rotate_owner, resume_staged_recovery,
-    sign_rotate_owner_cutover_artifacts, sign_rotate_recovery_freshness,
+    resume_staged_recovery_core, sign_rotate_owner_cutover_artifacts,
+    sign_rotate_recovery_freshness,
 };
 pub use resolve::{
     PenTarget, ResolveDeviceOpts, ResolvedDeviceCandidate, ResolvedDeviceMatch,
@@ -130,12 +109,6 @@ pub use share_resolve::{
     resolve_effective_pen_shares, resolve_effective_stream_services, update_share_host_pin,
     update_stream_host_pin,
 };
-pub use share_target_validation::{
-    GAME_PORT_DENYLIST, GAME_PORT_MIN, LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec,
-    LocalSharesFile, TargetValidationPolicy, is_denied_game_port, load_local_shares_file_optional,
-    save_local_shares_file, validate_folder_target, validate_game_port, validate_game_target,
-    validate_web_target,
-};
 pub use sync::{
     FetchedActivePenSync, FetchedPenSync, NEWER_FORMAT_UPGRADE_MSG, NewMemberDeviceNotice,
     PHASE_B_IDENTITY_UPGRADE_MSG, PreparedPenSync, SyncPenOutcome, apply_pen_sync_result,
@@ -144,7 +117,7 @@ pub use sync::{
     load_or_unwrap_verified_pen_gmk, log_sync_pending_notices_warn,
     map_canonical_cbor_upgrade_error, prepare_pen_sync, prepare_pen_sync_with_cache,
     sync_authority_state_from_registry, sync_authority_state_from_registry_with_local,
-    sync_owner_log_or_local, sync_pen_once,
+    sync_owner_log_or_local, sync_pen_once, sync_pen_once_with_state,
 };
 
 pub use hogman_client_core::{canonical_relay_url_str, unix_now_secs};

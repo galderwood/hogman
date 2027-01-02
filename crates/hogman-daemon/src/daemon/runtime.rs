@@ -61,7 +61,7 @@ use super::hosting::{
 };
 use super::inbound_router::PenInboundRouter;
 use super::ipc::{BoundIpcListener, DaemonIpcServer};
-use hogman_client_core::lock_log::DaemonLockGuard;
+use hogman_desktop_platform::lock_log::DaemonLockGuard;
 use super::reconcile::LockFreeSyncOutcome;
 use super::resolver::LivePenRouteTable;
 use super::revocation::evaluate_local_state_transition;

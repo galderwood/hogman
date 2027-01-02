@@ -16,8 +16,8 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use hogman_client_core::app_msg::{AppMsgStreamItem, subscribe_app_messages_via_ipc};
-use hogman_client_core::ipc_transport::default_ipc_socket_path;
+use hogman_desktop_platform::app_msg::{AppMsgStreamItem, subscribe_app_messages_via_ipc};
+use hogman_desktop_platform::ipc_transport::default_ipc_socket_path;
 use hogman_dag::{
     AuthorityState, DirectorySnapshot, Ed25519PublicKey, format_device_name_for_render,
     normalize_member_handle, sanitize_device_name_for_render,

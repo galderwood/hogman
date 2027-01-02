@@ -30,6 +30,8 @@ hogman-api-server.workspace = true
 hogman-client-core.workspace = true
 hogman-client-ops.workspace = true
 hogman-dag.workspace = true
+hogman-desktop-platform.workspace = true
+hogman-host-ops.workspace = true
 hogman-hostd = { path = "../hogman-hostd" }
 hogman-net = { workspace = true, features = ["portmapper"] }
 hogman-owner-keys.workspace = true

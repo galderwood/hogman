@@ -29,7 +29,7 @@ use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use hogman_client_core::ephemeral_stream::{
+use hogman_desktop_platform::ephemeral_stream::{
     EPHEMERAL_STREAM_ACCEPT_CLAIM_TIMEOUT_SECS, EPHEMERAL_STREAM_MAX_CONNECTIONS_CAP,
     EPHEMERAL_STREAM_MAX_TTL_SECS, EPHEMERAL_STREAM_MIN_TTL_SECS, VerifiedRemotePeer,
 };

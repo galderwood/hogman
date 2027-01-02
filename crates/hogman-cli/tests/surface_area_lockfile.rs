@@ -848,21 +848,6 @@ fn surface_area_lockfile_keychain_slots_and_persistent_state_files() {
             "config.json",
         ),
         (
-            "crates/hogman-client-core/src/ipc_transport.rs",
-            "IPC_SOCKET_FILE_NAME",
-            "ipc.sock",
-        ),
-        (
-            "crates/hogman-client-core/src/lock_log.rs",
-            "DAEMON_LOCK_FILE_NAME",
-            "daemon.lock",
-        ),
-        (
-            "crates/hogman-client-core/src/lock_log.rs",
-            "DAEMON_LOG_FILE_NAME",
-            "daemon.log",
-        ),
-        (
             "crates/hogman-client-core/src/state/fs_security.rs",
             "RETIRED_AGENT_RESULTS_DIRNAME",
             "agent_results",
@@ -883,11 +868,6 @@ fn surface_area_lockfile_keychain_slots_and_persistent_state_files() {
             "pobox_doors.json",
         ),
         (
-            "crates/hogman-client-ops/src/service/addon.rs",
-            "SERVICES_LEDGER_FILENAME",
-            "services.json",
-        ),
-        (
             "crates/hogman-daemon/src/daemon/ipc.rs",
             "IPC_SOCKET_FILE_NAME",
             "ipc.sock",
@@ -896,6 +876,26 @@ fn surface_area_lockfile_keychain_slots_and_persistent_state_files() {
             "crates/hogman-daemon/src/native_host/origin.rs",
             "NATIVE_HOST_MANIFEST_FILENAME",
             "network.hogman.browser.json",
+        ),
+        (
+            "crates/hogman-desktop-platform/src/ipc_transport.rs",
+            "IPC_SOCKET_FILE_NAME",
+            "ipc.sock",
+        ),
+        (
+            "crates/hogman-desktop-platform/src/lock_log.rs",
+            "DAEMON_LOCK_FILE_NAME",
+            "daemon.lock",
+        ),
+        (
+            "crates/hogman-desktop-platform/src/lock_log.rs",
+            "DAEMON_LOG_FILE_NAME",
+            "daemon.log",
+        ),
+        (
+            "crates/hogman-desktop-platform/src/service/addon.rs",
+            "SERVICES_LEDGER_FILENAME",
+            "services.json",
         ),
         (
             "crates/hogman-send/src/lib.rs",

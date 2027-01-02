@@ -1,6 +1,6 @@
 [package]
 name = "hogman-client-core"
-description = "Hogman V2 hot-only client state, config, registry HTTP client, loopback peer verification, PAC, and dev-client guards"
+description = "Hogman V2 mobile-clean hot-only client state, config, registry HTTP client, share/PO Box queries, and dev-client guards"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -25,14 +25,12 @@ data-encoding.workspace = true
 hex.workspace = true
 hogman-dag.workspace = true
 hogman-net.workspace = true
-hogman-win-proc.workspace = true
 http.workspace = true
 hyper.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-socket2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "fs"] }
@@ -42,9 +40,10 @@ zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+rustix = { workspace = true, features = ["process"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-hogman-darwin-proc.workspace = true
+[target.'cfg(windows)'.dependencies]
+hogman-win-proc.workspace = true
 
 [dev-dependencies]
 hogman-dag = { workspace = true, features = ["test-support"] }

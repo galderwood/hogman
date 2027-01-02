@@ -17,8 +17,8 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-use hogman_client_core::app_msg::{AppMsgSendParams, send_app_msg_via_ipc};
-use hogman_client_core::ephemeral_stream::EphemeralStreamToken;
+use hogman_desktop_platform::app_msg::{AppMsgSendParams, send_app_msg_via_ipc};
+use hogman_desktop_platform::ephemeral_stream::EphemeralStreamToken;
 use hogman_client_core::pobox_query::parse_msg_id_hex;
 use hogman_client_core::state::{
     ClientStore, EnvelopeLane, PenLifecycleStatus, PoboxEnvelopeStore,

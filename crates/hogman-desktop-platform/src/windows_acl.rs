@@ -217,9 +217,26 @@ pub fn verify_windows_staging_dir_acl(dir: &Path) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::verify_windows_owner_only_sddl;
+    use super::{verify_windows_owner_only_sddl, verify_windows_private_owner_sddl};
 
     const OWNER_SID: &str = "S-1-5-21-1000-2000-3000-1001";
+
+    #[test]
+    fn verify_windows_private_owner_sddl_enforces_owner_sid() {
+        verify_windows_private_owner_sddl(
+            &format!("O:{OWNER_SID}D:P(A;;FA;;;{OWNER_SID})"),
+            OWNER_SID,
+        )
+        .expect("owner-owned SDDL must pass");
+        assert!(
+            verify_windows_private_owner_sddl(
+                "O:S-1-5-21-999-888-777-1002D:P(A;;FA;;;S-1-5-21-999-888-777-1002)",
+                OWNER_SID,
+            )
+            .is_err(),
+            "foreign owner SID must be refused"
+        );
+    }
 
     #[test]
     fn s11_verify_windows_owner_only_sddl_enforces_owner_system_admin_dacl() {

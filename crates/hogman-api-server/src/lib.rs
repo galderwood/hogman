@@ -3,8 +3,9 @@
 //! and metadata-only [`DaemonEventBus`].
 //!
 //! Hard `RT-15` Cargo boundary (`#5608`): this crate depends ONLY on `{hogman-dag, hogman-net,
-//! hogman-client-core}` among workspace crates — strictly zero `hogman-owner-keys`, zero `argon2`,
-//! zero `hogman-client-ops`, zero `hogman-daemon`, zero `hogman-hostd`, and zero `hogman-cli`.
+//! hogman-client-core, hogman-desktop-platform}` among workspace crates — strictly zero
+//! `hogman-owner-keys`, zero `argon2`, zero `hogman-client-ops`, zero `hogman-host-ops`,
+//! zero `hogman-daemon`, zero `hogman-hostd`, and zero `hogman-cli`.
 //!
 //! Reads compile-time `dev-client` (`hogman-dev`, D-117) isolation directly from
 //! `hogman_client_core::dev_guard::IS_DEV_CLIENT` without defining a local `dev-client` feature
@@ -87,10 +88,15 @@ mod rt15_boundary_tests {
         );
 
         // 1. Direct workspace dependencies in Cargo.toml & Cargo.lock must be strictly limited to
-        //    `{hogman-dag, hogman-net, hogman-client-core}`.
+        //    `{hogman-dag, hogman-net, hogman-client-core, hogman-desktop-platform}`.
         graph.assert_direct_workspace_allowlist(
             "hogman-api-server",
-            &["hogman-dag", "hogman-net", "hogman-client-core"],
+            &[
+                "hogman-dag",
+                "hogman-net",
+                "hogman-client-core",
+                "hogman-desktop-platform",
+            ],
         );
 
         // 2. Full transitive closure in Cargo.lock via BFS.
@@ -102,12 +108,14 @@ mod rt15_boundary_tests {
         );
 
         // Strict transitive workspace-crate allowlist (`hogman-darwin-proc`/`hogman-win-proc` via
-        // `hogman-client-core` target-gated deps; `netwatch` via `[patch.crates-io]` in `hogman-net`).
+        // `hogman-desktop-platform`/`hogman-client-core` target-gated deps; `netwatch` via
+        // `[patch.crates-io]` in `hogman-net`).
         graph.assert_workspace_allowlist(
             "hogman-api-server",
             &[
                 "hogman-api-server",
                 "hogman-client-core",
+                "hogman-desktop-platform",
                 "hogman-net",
                 "hogman-dag",
                 "hogman-darwin-proc",
@@ -121,6 +129,7 @@ mod rt15_boundary_tests {
             "hogman-owner-keys",
             "argon2",
             "hogman-client-ops",
+            "hogman-host-ops",
             "hogman-daemon",
             "hogman-hostd",
             "hogman-acme",

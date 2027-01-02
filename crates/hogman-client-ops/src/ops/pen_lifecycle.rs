@@ -27,8 +27,6 @@ use crate::state::{
     PenLifecycleStatus, canonical_share_scope_key,
 };
 
-use super::host_shares::default_shares_file_path;
-use super::share_target_validation::load_local_shares_file_optional;
 use super::pen_wipe::{LocalPenWipeReport, wipe_pen_local_state};
 use super::sync::{
     apply_pen_sync_result, fetch_pen_sync_network_with_owner_fallback, prepare_pen_sync,
@@ -132,9 +130,24 @@ fn count_members_and_shares(
             share_keys.insert(canonical_share_scope_key(&entry.slug));
         }
     }
-    let local_shares_path = default_shares_file_path(store.root_dir(), &rec.group_id);
-    if let Ok(Some(local_shares)) = load_local_shares_file_optional(&local_shares_path) {
-        for s in local_shares.shares {
+    const MAX_LOCAL_SHARES_SLUG_READ_BYTES: usize = 256 * 1024;
+    #[derive(serde::Deserialize)]
+    struct LocalShareSlugEntry {
+        slug: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct LocalShareSlugList {
+        #[serde(default)]
+        shares: Vec<LocalShareSlugEntry>,
+    }
+    let local_shares_path =
+        hogman_client_core::share_query::default_shares_file_path(store.root_dir(), &rec.group_id);
+    if let Ok(Some(raw)) = crate::state::read_private_file_bounded_readonly(
+        &local_shares_path,
+        MAX_LOCAL_SHARES_SLUG_READ_BYTES,
+    ) && let Ok(parsed) = serde_json::from_slice::<LocalShareSlugList>(&raw)
+    {
+        for s in parsed.shares {
             share_keys.insert(canonical_share_scope_key(&s.slug));
         }
     }

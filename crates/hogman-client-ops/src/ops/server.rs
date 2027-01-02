@@ -578,8 +578,11 @@ pub async fn server_disable(
             // cleanly (symlink-safe regular file unlink) so re-enabling hosting later cannot
             // silently revive forgotten persistent `ALPN_STREAM` listeners.
             if disable_local_device {
-                let streams_path =
-                    super::default_streams_file_path(&state_dir_for_streams, &group_id_for_streams);
+                let streams_path = super::default_shares_file_path(
+                    &state_dir_for_streams,
+                    &group_id_for_streams,
+                )
+                .with_file_name("streams.json");
                 match std::fs::symlink_metadata(&streams_path) {
                     Ok(meta) if meta.file_type().is_file() => {
                         if let Err(err) = std::fs::remove_file(&streams_path)

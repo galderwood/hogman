@@ -20,7 +20,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 #[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 
-use hogman_client_core::pac::{
+use hogman_desktop_platform::pac::{
     FAIL_CLOSED_PAC_PROXY, PacPenEntry, evaluate_pac_route, generate_static_pac,
 };
 use hogman_daemon::blind_proxy::{

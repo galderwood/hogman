@@ -1230,9 +1230,9 @@ fn d129_addon_exec_canonicalization_and_cwd_security_hardening() {
     }
     #[cfg(windows)]
     {
-        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&tmp).unwrap();
-        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&bin_dir).unwrap();
-        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&work_dir).unwrap();
+        crate::windows_acl::apply_windows_owner_only_dacl(&tmp).unwrap();
+        crate::windows_acl::apply_windows_owner_only_dacl(&bin_dir).unwrap();
+        crate::windows_acl::apply_windows_owner_only_dacl(&work_dir).unwrap();
     }
 
     let real_bin = create_test_binary(&bin_dir, "real-addon", 0o755);
@@ -1400,7 +1400,7 @@ fn d129_addon_exec_canonicalization_and_cwd_security_hardening() {
             "world-writable Windows cwd must fail closed"
         );
         // Restricting ACL makes it pass!
-        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&bad_cwd).unwrap();
+        crate::windows_acl::apply_windows_owner_only_dacl(&bad_cwd).unwrap();
         verify_addon_cwd(&bad_cwd).expect("restricted Windows cwd must pass");
     }
 
@@ -1956,9 +1956,9 @@ fn d129_windows_addon_task_xml_utf16le_bom_sid_escaping_and_temp_cleanup() {
     }
     #[cfg(windows)]
     {
-        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&tmp).unwrap();
-        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&bin_dir).unwrap();
-        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&work_dir).unwrap();
+        crate::windows_acl::apply_windows_owner_only_dacl(&tmp).unwrap();
+        crate::windows_acl::apply_windows_owner_only_dacl(&bin_dir).unwrap();
+        crate::windows_acl::apply_windows_owner_only_dacl(&work_dir).unwrap();
     }
 
     let addon_bin = create_test_binary(&bin_dir, "bridge.exe", 0o755);
@@ -2179,7 +2179,7 @@ fn d129_windows_addon_task_xml_utf16le_bom_sid_escaping_and_temp_cleanup() {
         // Also enforce '%' refusal directly inside verify_addon_service_spec on Windows even for real existing paths!
         let pct_dir = tmp.join("dir%TEMP%");
         std::fs::create_dir_all(&pct_dir).unwrap();
-        hogman_client_core::windows_acl::apply_windows_owner_only_dacl(&pct_dir).unwrap();
+        crate::windows_acl::apply_windows_owner_only_dacl(&pct_dir).unwrap();
         let pct_bin = create_test_binary(&pct_dir, "tool.exe", 0o755);
         assert!(
             verify_addon_service_spec(

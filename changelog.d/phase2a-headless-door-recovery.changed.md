@@ -1,0 +1,1 @@
+- `core/client-ops`: extract headless, mobile-clean PO Box door/approve session state machines (`hogman_client_ops::ops::pobox_door::door_session`) and ownership recovery session logic (`hogman_client_ops::ops::recovery::session`) from `hogman-cli`, collapsing duplicated CLI polling/approval/recovery loops into thin wrappers with byte-stable CLI and JSON output.

@@ -10,7 +10,7 @@ mod pen_lifecycle;
 mod pen_wipe;
 pub mod pobox;
 pub mod pobox_door;
-mod recovery;
+pub mod recovery;
 mod resolve;
 mod server;
 mod share_resolve;

@@ -8,7 +8,7 @@
 //! - Only executes recovery writes (directory backfill / auto-ack) when `auto_handle_recovery`
 //!   is explicitly `true`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -148,6 +148,108 @@ pub fn list_pen_open_door_ids(
         .filter(|e| e.group_id_hex == gid_hex)
         .filter_map(|e| parse_door_id_hex(&e.door_id_hex).ok())
         .collect())
+}
+
+/// Locally tracked unexpired open doors grouped by pen slug (`hogman close`).
+#[derive(Debug, Clone)]
+pub struct OpenPenDoorsGroup {
+    pub pen_slug: String,
+    pub group_id: GroupId,
+    pub doors: Vec<([u8; POBOX_ID_LEN], i64)>,
+}
+
+/// Lists all locally indexed unexpired open PO Box doors grouped by pen slug.
+pub fn list_open_doors_grouped_by_pen(
+    store: &ClientStore,
+    now_unix: i64,
+) -> anyhow::Result<BTreeMap<String, OpenPenDoorsGroup>> {
+    let mut open_by_pen: BTreeMap<String, OpenPenDoorsGroup> = BTreeMap::new();
+    for entry in list_door_index(store)? {
+        if entry.expires_at_unix <= now_unix {
+            continue;
+        }
+        let (Ok(door_id), Ok(gid)) = (
+            parse_door_id_hex(&entry.door_id_hex),
+            GroupId::from_hex(&entry.group_id_hex),
+        ) else {
+            continue;
+        };
+        let slug = store
+            .get_pen(&gid)
+            .map(|r| r.pen_slug.clone())
+            .unwrap_or_else(|| entry.group_id_hex.clone());
+        open_by_pen
+            .entry(slug.clone())
+            .or_insert_with(|| OpenPenDoorsGroup {
+                pen_slug: slug,
+                group_id: gid,
+                doors: Vec::new(),
+            })
+            .doors
+            .push((door_id, entry.expires_at_unix));
+    }
+    Ok(open_by_pen)
+}
+
+/// Outcome of scanning a pen's locally tracked doors to find a live open door (`open --show`).
+#[derive(Debug)]
+pub enum LivePenDoorLookup {
+    Live(OpenedPoboxDoor),
+    LiveUnverified {
+        door: OpenedPoboxDoor,
+        error: anyhow::Error,
+    },
+    MissingLocalSecret,
+    CleanedRemoteClosed,
+    None,
+}
+
+/// Finds the newest unexpired locally tracked open door for `group_id` and verifies its liveness
+/// against `client`, wiping any door that has closed or expired remotely.
+pub async fn find_live_open_door_for_pen(
+    store: &ClientStore,
+    hot: &dyn HotKeychainStore,
+    client: &RegistryClient,
+    group_id: GroupId,
+    now_unix: i64,
+) -> anyhow::Result<LivePenDoorLookup> {
+    let target_gid_hex = group_id.to_hex();
+    let mut entries: Vec<_> = list_door_index(store)?
+        .into_iter()
+        .filter(|e| e.group_id_hex == target_gid_hex && e.expires_at_unix > now_unix)
+        .collect();
+    entries.sort_by(|a, b| {
+        b.expires_at_unix
+            .cmp(&a.expires_at_unix)
+            .then_with(|| a.door_id_hex.cmp(&b.door_id_hex))
+    });
+
+    let mut saw_missing_secret = false;
+    let mut cleaned_remote_closed = false;
+
+    for entry in entries {
+        let Ok(door_id) = parse_door_id_hex(&entry.door_id_hex) else {
+            continue;
+        };
+        match check_persisted_door_liveness(store, hot, client, group_id, &door_id).await? {
+            PersistedDoorLiveness::MissingLocalSecret => saw_missing_secret = true,
+            PersistedDoorLiveness::RemoteClosedOrExpired => cleaned_remote_closed = true,
+            PersistedDoorLiveness::Live(reconstructed) => {
+                return Ok(LivePenDoorLookup::Live(reconstructed));
+            }
+            PersistedDoorLiveness::LiveUnverified { door, error } => {
+                return Ok(LivePenDoorLookup::LiveUnverified { door, error });
+            }
+        }
+    }
+
+    if saw_missing_secret {
+        Ok(LivePenDoorLookup::MissingLocalSecret)
+    } else if cleaned_remote_closed {
+        Ok(LivePenDoorLookup::CleanedRemoteClosed)
+    } else {
+        Ok(LivePenDoorLookup::None)
+    }
 }
 
 /// Liveness check result for a locally persisted PO Box door.

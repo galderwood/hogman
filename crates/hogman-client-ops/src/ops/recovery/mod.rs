@@ -2,6 +2,8 @@
 //! blank-machine 24-word recovery, and crash-resumable multi-step recovery
 //! execution (`M1`, `R3-ops-2`, `D-106`, `D-134`).
 
+pub mod session;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 

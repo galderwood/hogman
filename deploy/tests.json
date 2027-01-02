@@ -133,7 +133,16 @@
       "cmd": [
         "deploy/check-s1-boundary.sh"
       ],
-      "note": "enforces S1 boundary: hogman-hostd never depends on hogman-cli"
+      "note": "enforces S1 boundary: hogman-hostd never depends on client crates"
+    },
+    {
+      "name": "mobile-crate-boundaries",
+      "tier": "pr",
+      "path": "deploy/check-mobile-boundaries.sh",
+      "cmd": [
+        "deploy/check-mobile-boundaries.sh"
+      ],
+      "note": "enforces mobile-clean core crate boundary on aarch64-apple-ios and aarch64-linux-android"
     },
     {
       "name": "rust-clippy",

@@ -1,1 +1,0 @@
-- Removed the green active-pen count badge from the browser extension toolbar icon in normal operation so the icon stays unobstructed (`EXIT`, `OFF`, and `!` alert badges remain unchanged).

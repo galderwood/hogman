@@ -615,7 +615,7 @@ fn format_recovery_preview_plan_detailed(
         lines.push("Blank-machine self-enrollment (AddDevice at seq N+1):".to_owned());
         lines.push(format!("  - Handle:      {handle_desc}"));
         lines.push(format!("  - Device name: {dev_desc}"));
-        lines.push("  - Role:        host (with fresh 90-day CertGrant)".to_owned());
+        lines.push("  - Role:        host (with fresh CertGrant)".to_owned());
     }
 
     lines.push(String::new());

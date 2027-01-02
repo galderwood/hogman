@@ -7,7 +7,6 @@
 //!   exclusively via [`sanitize_cli_display`] (visibly escaping OSC 52, BiDi, and ANSI codes).
 //! - Requires exact typed `SERVER` confirmation for `wants_host == true` join drops.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -15,43 +14,52 @@ use std::time::Duration;
 use anyhow::bail;
 use hogman_dag::pobox::{DoorKind, POBOX_ID_LEN};
 use hogman_dag::{
-    DefaultDeviceNameProposal, MAX_MEMBER_HANDLE_LEN, RESERVED_OWN_DEVICE_HANDLE,
-    derive_pen_transport_key, normalize_and_validate_device_name, normalize_member_handle,
-    normalize_member_handle_for_write,
+    DefaultDeviceNameProposal, RESERVED_OWN_DEVICE_HANDLE, derive_pen_transport_key,
+    normalize_and_validate_device_name, normalize_member_handle_for_write,
 };
 use url::Url;
 use zeroize::Zeroizing;
 
 use crate::config::load_config;
-use crate::ops::load_or_hydrate_directory;
+use crate::ops::pobox_door::door_session::{
+    CodeScanRole, CommitDropOptions, CommitSasProof, DoorDropDecision, DoorDropNotice,
+    DoorPollLoopConfig, DoorScanMode, DoorSessionEvent, DoorSessionHandler, MatchedCodeDrop,
+    ScannedDoorItem, ScannedDropCommitOutcome, commit_scanned_drop, run_foreground_door_session,
+    scan_doors_for_code_match, scan_single_door_batch,
+};
 use crate::ops::pobox_door::workflow::{
-    DropClassification, PersistedDoorLiveness, RetiredHandleInspection,
-    check_persisted_door_liveness, classify_door_drop, close_single_door_for_pen,
-    door_close_may_need_owner_key, has_local_active_or_pending_owner_key, is_local_pen_owner,
+    DropClassification, LivePenDoorLookup, OpenPenDoorsGroup, RetiredHandleInspection,
+    close_single_door_for_pen, door_close_may_need_owner_key, find_live_open_door_for_pen,
+    has_local_active_or_pending_owner_key, is_local_pen_owner, list_open_doors_grouped_by_pen,
     list_pen_open_door_ids,
 };
+pub use crate::ops::pobox_door::{
+    AUTO_APPROVE_INVALID_DROP_CEILING, AUTO_APPROVE_POLL_INTERVAL,
+    DEFAULT_AUTO_APPROVE_DOOR_TTL_SECS, DEFAULT_AUTO_APPROVE_MAX_DROPS,
+    MAX_AUTO_APPROVE_DOOR_TTL_SECS,
+};
+#[cfg(test)]
+pub(crate) use crate::ops::pobox_door::resolve_auto_approve_handle;
+pub(crate) use crate::ops::pobox_door::validate_approve_code_format;
 use crate::ops::pobox_door::{
     DEFAULT_KNOCK_POLL_INTERVAL, DEFAULT_KNOCK_WAIT_DURATION, KNOCK_WAIT_TIMEOUT_MANUAL_SYNC_MSG,
     KNOCK_WAIT_TIMEOUT_MSG, KnockWaitOutcome, OWN_DEVICE_HANDLE_FLAG_ERR,
-    OWN_DEVICE_SERVER_FLAG_ERR, OpenedPoboxDoor, OwnerRequestAction, SubmittedKnock,
-    VerifiedPoboxDrop, ack_pobox_door_drops, approve_pobox_join_drop,
-    approve_pobox_owner_own_device_drop, backfill_join_drop_directory_if_missing,
-    backfill_owner_own_device_directory_if_missing, close_pobox_door, fetch_and_verify_door_drops,
-    fetch_and_verify_door_for_knock, format_duration_brief, forward_device_add_to_owner,
-    list_pobox_owner_requests, open_pobox_door, parse_door_id_hex, parse_pobox_door_ttl,
+    OWN_DEVICE_SERVER_FLAG_ERR, OpenDoorMode, OpenedPoboxDoor, OwnerRequestAction, SubmittedKnock,
+    VerifiedPoboxDrop, ack_pobox_door_drops, close_pobox_door, fetch_and_verify_door_for_knock,
+    format_duration_brief, list_pobox_owner_requests, open_pobox_door, parse_door_id_hex,
     poll_knock_pickup, process_pobox_owner_request, resolve_door_opener_key,
-    submit_verified_pobox_knock, sweep_expired_doors, verify_typed_sas,
+    resolve_open_door_policy, submit_verified_pobox_knock, sweep_expired_doors, verify_typed_sas,
 };
 use crate::ops::{
-    load_or_init_master_seed, load_owner_secret_key, load_owner_secret_key_opt,
-    reconcile_retired_handles_with_state, resolve_pen, sync_authority_state_from_registry,
+    load_or_init_master_seed, load_owner_secret_key, load_owner_secret_key_opt, resolve_pen,
     unix_now_secs,
 };
-use crate::registry_client::{RegistryClient, RegistryClientError};
+use crate::registry_client::RegistryClient;
+#[cfg(test)]
+use crate::state::HotKeychainStore;
 use crate::state::{
-    ClientStore, HotKeychainStore, OwnerKeyVault, OwnerKeyVaultStore, OwnerUnlockCache,
-    delete_door_secret, list_door_index, open_hot_keychain, open_owner_vault_readonly,
-    open_owner_vault_with_cache,
+    ClientStore, OwnerKeyVault, OwnerKeyVaultStore, OwnerUnlockCache, delete_door_secret,
+    list_door_index, open_hot_keychain, open_owner_vault_readonly, open_owner_vault_with_cache,
 };
 
 use super::DEFAULT_REGISTRY_URL;
@@ -210,9 +218,9 @@ pub(super) enum PromptOutcome {
     Eof,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SasDecision {
-    Approve,
+    Approve(String),
     Decline,
     Skip,
     Mismatch,
@@ -236,25 +244,10 @@ fn prompt_sas_decision<IO: ApprovePromptIo>(
         return Ok(SasDecision::Decline);
     }
     if verify_typed_sas(expected_sas, trimmed) {
-        Ok(SasDecision::Approve)
+        Ok(SasDecision::Approve(trimmed.to_owned()))
     } else {
         Ok(SasDecision::Mismatch)
     }
-}
-
-/// Validates `--code` strictly up front (`123456` or `123-456`).
-pub(crate) fn validate_approve_code_format(raw: &str) -> anyhow::Result<String> {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    let ok = (bytes.len() == 6 && bytes.iter().all(u8::is_ascii_digit))
-        || (bytes.len() == 7
-            && bytes[3] == b'-'
-            && bytes[..3].iter().all(u8::is_ascii_digit)
-            && bytes[4..].iter().all(u8::is_ascii_digit));
-    if !ok {
-        bail!("invalid verification code format; expected 6 digits (e.g. 123456 or 123-456)");
-    }
-    Ok(trimmed.to_owned())
 }
 
 pub(super) fn prompt_exact_token<IO: ApprovePromptIo>(
@@ -446,21 +439,6 @@ fn format_open_door_json(opened: &OpenedPoboxDoor) -> anyhow::Result<String> {
     }))?)
 }
 
-/// Default lifetime for bare foreground auto-approve `hogman open` doors (15 minutes).
-pub const DEFAULT_AUTO_APPROVE_DOOR_TTL_SECS: i64 = 900;
-
-/// Hard maximum lifetime for foreground auto-approve `hogman open` doors (15 minutes).
-pub const MAX_AUTO_APPROVE_DOOR_TTL_SECS: i64 = 900;
-
-/// Default maximum cumulative approvals for foreground auto-approve `hogman open` doors.
-pub const DEFAULT_AUTO_APPROVE_MAX_DROPS: u8 = 10;
-
-/// Maximum invalid/corrupt drops tolerated before foreground auto-approve closes the door.
-pub const AUTO_APPROVE_INVALID_DROP_CEILING: usize = 50;
-
-/// Default polling interval for foreground auto-approve `hogman open` doors.
-pub const AUTO_APPROVE_POLL_INTERVAL: Duration = Duration::from_millis(1200);
-
 /// CLI options for `hogman open` (`D-132`).
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct OpenDoorCliOptions<'a> {
@@ -472,86 +450,9 @@ pub(super) struct OpenDoorCliOptions<'a> {
     pub password_file: Option<&'a Path>,
 }
 
-/// Configuration for the foreground auto-approve poll loop (parameterized for deterministic tests).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct AutoApproveLoopConfig {
-    pub max_approvals: usize,
-    pub invalid_drop_ceiling: usize,
-    pub poll_interval: Duration,
-    pub ttl: Duration,
-}
-
-/// Resolves a unique, write-valid handle for an auto-approved joiner (`D-132` / `T-54`).
-///
-/// Collisions against active member handles, `owner_handle`, `dir.retired_handles`, or reserved
-/// handles (`"own-device"`, `"owner"`) ALWAYS receive a fresh `-2`, `-3`, ... suffix (truncating
-/// `<base>` cleanly to keep total length `<= MAX_MEMBER_HANDLE_LEN`), so auto-approve NEVER
-/// overwrites an existing identity or restores a retired `member_id`.
-pub(crate) fn resolve_auto_approve_handle(
-    raw_handle: &str,
-    dir: &hogman_dag::DirectorySnapshot,
-    owner_handle: &str,
-) -> anyhow::Result<String> {
-    if dir.handles_exhausted() {
-        bail!(
-            "cannot auto-approve new member in pen '{}': retired handles reached the 512-entry limit (handles_exhausted); resolve with `hogman pen recover --pen {} --clear-retired-handles`",
-            dir.pen_slug,
-            dir.pen_slug
-        );
-    }
-
-    let mut taken: BTreeSet<String> = BTreeSet::new();
-    taken.insert(RESERVED_OWN_DEVICE_HANDLE.to_owned());
-    taken.insert("owner".to_owned());
-    if let Ok(oh) = normalize_member_handle(owner_handle) {
-        taken.insert(oh);
-    }
-    for profile in dir.members.values() {
-        if let Ok(h) = normalize_member_handle(&profile.handle) {
-            taken.insert(h);
-        }
-    }
-    for retired in dir.retired_handles.keys() {
-        if let Ok(h) = normalize_member_handle(retired) {
-            taken.insert(h);
-        }
-    }
-
-    let base = match normalize_member_handle(raw_handle) {
-        Ok(norm) if norm != RESERVED_OWN_DEVICE_HANDLE && norm != "owner" => norm,
-        _ => "member".to_owned(),
-    };
-
-    if !taken.contains(&base) && normalize_member_handle_for_write(&base).is_ok() {
-        return Ok(base);
-    }
-
-    const MAX_SUFFIX_ATTEMPTS: u32 = 10_000;
-    for n in 2..=MAX_SUFFIX_ATTEMPTS {
-        let suffix = format!("-{n}");
-        let max_base_len = MAX_MEMBER_HANDLE_LEN.saturating_sub(suffix.len());
-        if max_base_len == 0 {
-            break;
-        }
-        let truncated = &base[..base.len().min(max_base_len)];
-        let trimmed = truncated.trim_end_matches(['-', '_']);
-        let prefix = if trimmed.is_empty() {
-            // `base` passed `normalize_member_handle`, so byte 0 is guaranteed ASCII `[a-z0-9]`.
-            &base[..1]
-        } else {
-            trimmed
-        };
-        let candidate = format!("{prefix}{suffix}");
-        if !taken.contains(&candidate) && normalize_member_handle_for_write(&candidate).is_ok() {
-            return Ok(candidate);
-        }
-    }
-
-    bail!(
-        "could not allocate a unique handle for '{}'",
-        crate::tui::sanitize_single_line(raw_handle)
-    )
-}
+/// Configuration for the foreground poll loops (test alias of [`DoorPollLoopConfig`]).
+#[cfg(test)]
+pub(crate) type AutoApproveLoopConfig = DoorPollLoopConfig;
 
 fn format_auto_approve_joined_line(handle: &str, device_name: &str) -> String {
     let safe_handle = crate::tui::sanitize_single_line(handle);
@@ -583,1304 +484,419 @@ fn emit_auto_approve_opened_output<IO: ApprovePromptIo>(
     ))
 }
 
-/// Runs the foreground auto-approve poll loop for an open `DoorKind::JoinPen` door until
-/// `max_approvals` joiners are approved, `invalid_drop_ceiling` invalid drops are seen, `ttl`
-/// elapses, the door closes remotely (`404`), or `shutdown` resolves (`Ctrl-C` / `SIGTERM`).
-///
-/// Caller is responsible for closing the door via [`close_pobox_door`] and dropping `sk_owner`
-/// on EVERY exit path.
+fn emit_door_drop_notice<IO: ApprovePromptIo>(
+    io: &mut IO, notice: &DoorDropNotice, mode: NoticeStyle,
+) -> io::Result<()> {
+    match notice {
+        DoorDropNotice::RejectAddOwnWantsHost { device_name } => io.write_prompt(&format!(
+            "Rejected AddOwnDevice drop for '{}': server/host role is forbidden.\n",
+            crate::tui::sanitize_single_line(device_name),
+        )),
+        DoorDropNotice::AlreadyRevoked { device_name, fingerprint } => {
+            let safe = crate::tui::sanitize_single_line(device_name);
+            if mode == NoticeStyle::AutoApprove {
+                io.write_output(&format!("Note: skipping previously revoked device ({safe}).\n"))
+            } else {
+                io.write_prompt(&format!("Skipping previously revoked device {safe} ({fingerprint}).\n"))
+            }
+        }
+        DoorDropNotice::AlreadyActiveInDirectory { device_name, fingerprint } => {
+            let safe = crate::tui::sanitize_single_line(device_name);
+            match mode {
+                NoticeStyle::AutoApprove => io.write_output(&format!("Note: device ({safe}) is already active in pen; skipping.\n")),
+                NoticeStyle::MemberInbox => io.write_prompt(&format!("Skipping already-active device {safe} ({fingerprint}).\n")),
+                NoticeStyle::SilentAlreadyActive => Ok(()),
+            }
+        }
+        DoorDropNotice::RejectInvalidHandle { handle, error } => io.write_prompt(&format!(
+            "Skipping drop with invalid handle '{}': {}\n",
+            crate::tui::sanitize_single_line(handle), crate::tui::sanitize_single_line(error),
+        )),
+        DoorDropNotice::RetiredHandleBlocked { error, .. } => {
+            io.write_prompt(&format!("{}\n", crate::tui::sanitize_single_line(error)))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeStyle { AutoApprove, MemberInbox, SilentAlreadyActive }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropPromptCtx { ForegroundVerify, ForegroundOwnDevice, InboxOwner, InboxMember }
+
+fn join_role_label(wants_host: bool, owner_collision: bool, members_can_host: bool) -> &'static str {
+    if owner_collision { "client-only (owner-handle collision)" }
+    else if !wants_host { "client-only" }
+    else if !members_can_host { "client-only (pen policy members_can_host=off)" }
+    else { "desktop (hosting enabled)" }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_auto_approve_door_loop<IO, FShutdown>(
-    store: &mut ClientStore,
-    hot: &dyn HotKeychainStore,
-    owner: &dyn OwnerKeyVaultStore,
-    client: &RegistryClient,
-    sk_owner: &hogman_dag::Ed25519SecretKey,
-    opened: &OpenedPoboxDoor,
-    cfg: AutoApproveLoopConfig,
-    shutdown: FShutdown,
-    io: &mut IO,
-) -> anyhow::Result<usize>
-where
-    IO: ApprovePromptIo,
-    FShutdown: std::future::Future<Output = ()>,
-{
-    if opened.door_kind != DoorKind::JoinPen {
-        bail!("refusing auto-approve loop for non-JoinPen door");
-    }
-
-    tokio::pin!(shutdown);
-    let deadline = tokio::time::Instant::now() + cfg.ttl;
-    let mut approved_count = 0usize;
-    let mut invalid_drops_seen = 0usize;
-    let mut last_poll_err: Option<String> = None;
-
-    loop {
-        match fetch_and_verify_door_drops(hot, client, sk_owner, &opened.door_id).await {
-            Ok(batch) => {
-                last_poll_err = None;
-                let mut drops_to_ack: Vec<[u8; 32]> = batch.invalid_drop_ids;
-                invalid_drops_seen = invalid_drops_seen.saturating_add(drops_to_ack.len());
-
-                if !batch.drops.is_empty() {
-                    let owner_device_pk = store
-                        .get_pen(&opened.group_id)
-                        .map(|r| r.device_pubkey);
-                    for drop in batch.drops {
-                        // Hard invariant: NEVER auto-approve AddOwnDevice drops!
-                        if drop.door_kind != DoorKind::JoinPen {
-                            drops_to_ack.push(drop.drop_id);
-                            invalid_drops_seen = invalid_drops_seen.saturating_add(1);
-                            continue;
-                        }
-
-                        let (state, mut hydrated) =
-                            sync_and_hydrate(store, hot, client, sk_owner, &opened.group_id)
-                                .await?;
-                        if state.active_devices().contains_key(&drop.knock.pk_device) {
-                            drops_to_ack.push(drop.drop_id);
-                            let safe_dev =
-                                crate::tui::sanitize_single_line(&drop.knock.device_name);
-                            io.write_output(&format!(
-                                "Note: device ({safe_dev}) is already active in pen; skipping.\n"
-                            ))?;
-                            continue;
-                        }
-                        if state.revoked_pubkeys().contains(&drop.knock.pk_device) {
-                            drops_to_ack.push(drop.drop_id);
-                            invalid_drops_seen = invalid_drops_seen.saturating_add(1);
-                            let safe_dev =
-                                crate::tui::sanitize_single_line(&drop.knock.device_name);
-                            io.write_output(&format!(
-                                "Note: skipping previously revoked device ({safe_dev}).\n"
-                            ))?;
-                            continue;
-                        }
-
-                        reconcile_retired_handles_with_state(
-                            &state,
-                            &mut hydrated.snapshot,
-                            unix_now_secs(),
-                        );
-                        let owner_handle = owner_device_pk
-                            .and_then(|pk| hydrated.snapshot.members.get(&pk))
-                            .map(|m| m.handle.as_str())
-                            .unwrap_or("");
-                        let unique_handle = resolve_auto_approve_handle(
-                            &drop.knock.handle,
-                            &hydrated.snapshot,
-                            owner_handle,
-                        )?;
-
-                        let approved = approve_pobox_join_drop(
-                            store,
-                            hot,
-                            owner,
-                            client,
-                            sk_owner,
-                            &drop,
-                            true,
-                            false,
-                            Some(&unique_handle),
-                            false,
-                            None,
-                            false,
-                        )
-                        .await?;
-
-                        io.write_output(&format_auto_approve_joined_line(
-                            &approved.handle,
-                            &approved.device_name,
-                        ))?;
-                        approved_count += 1;
-                        if approved_count >= cfg.max_approvals {
-                            break;
-                        }
-                    }
-                }
-
-                if !drops_to_ack.is_empty()
-                    && let Err(err) = ack_pobox_door_drops(
-                        client,
-                        sk_owner,
-                        &opened.group_id,
-                        &opened.door_id,
-                        &drops_to_ack,
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        group_id = %opened.group_id.to_hex(),
-                        %err,
-                        "failed acknowledging invalid/skipped drops during auto-approve loop"
-                    );
-                }
-
-                if approved_count >= cfg.max_approvals {
-                    break;
-                }
-                if invalid_drops_seen >= cfg.invalid_drop_ceiling {
-                    io.write_prompt(&format!(
-                        "Warning: closing door after receiving {invalid_drops_seen} invalid drop(s).\n"
-                    ))?;
-                    break;
-                }
-            }
-            Err(err)
-                if err
-                    .downcast_ref::<RegistryClientError>()
-                    .and_then(RegistryClientError::http_status)
-                    == Some(404) =>
-            {
-                break;
-            }
-            Err(err) => {
-                let msg = crate::tui::sanitize_single_line(&err.to_string());
-                if last_poll_err.as_deref() != Some(msg.as_str()) {
-                    io.write_prompt(&format!(
-                        "Warning: transient error polling for joins ({msg}); retrying...\n"
-                    ))?;
-                    last_poll_err = Some(msg);
-                }
-            }
-        }
-
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::select! {
-            biased;
-            _ = &mut shutdown => break,
-            _ = tokio::time::sleep_until(deadline) => break,
-            _ = tokio::time::sleep(cfg.poll_interval) => {}
+fn prompt_owner_handle_confirm<IO: ApprovePromptIo>(
+    io: &mut IO, handle: &str, device_name: &str, is_backfill: bool,
+    cancel_on_fail: bool, leading_nl: bool, emit_warning: bool,
+) -> anyhow::Result<StepAction> {
+    let verb = if cancel_on_fail { "cancels" } else { "skips" };
+    if emit_warning {
+        let lead = if leading_nl { "\n" } else { "" };
+        let sh = crate::tui::sanitize_single_line(handle);
+        if is_backfill {
+            io.write_prompt(&format!(
+                "{lead}WARNING: backfilling directory entry for '{sh}' ({}) uses the owner's handle; host/server role must be OFF.\n\n",
+                crate::tui::sanitize_single_line(device_name),
+            ))?;
+        } else {
+            io.write_prompt(&format!("\nWARNING: knock for '{sh}' uses the owner's handle; host/server role will be forced OFF.\n\n"))?;
         }
     }
+    let action = if is_backfill { "backfill" } else { "approve" };
+    let prompt = format!("Type OWNER-HANDLE to {action} this device under the owner handle [anything else {verb}]: ");
+    match prompt_exact_token(io, &prompt, "OWNER-HANDLE")? {
+        PromptOutcome::Matched(_) => Ok(StepAction::Proceed),
+        PromptOutcome::Mismatch if cancel_on_fail => bail!("owner-handle confirmation mismatch; canceled"),
+        PromptOutcome::Mismatch => {
+            io.write_prompt(&format!("Owner-handle confirmation mismatch; skipping {}.\n", if is_backfill { "backfill" } else { "drop" }))?;
+            Ok(StepAction::Skip)
+        }
+        PromptOutcome::Eof if cancel_on_fail => bail!("canceled (EOF)"),
+        PromptOutcome::Eof => Ok(StepAction::Eof),
+    }
+}
 
-    Ok(approved_count)
+#[allow(clippy::too_many_arguments)]
+fn prompt_restore_handle_confirm<IO: ApprovePromptIo>(
+    io: &mut IO, handle: &str, member_id_hex: &str, is_backfill: bool,
+    cancel_on_fail: bool, emit_warning: bool, leading_nl: bool, include_mid: bool,
+) -> anyhow::Result<StepAction> {
+    let sh = crate::tui::sanitize_single_line(handle);
+    if emit_warning {
+        let lead = if leading_nl { "\n" } else { "" };
+        io.write_prompt(&format!(
+            "{lead}WARNING: This approval RESTORES @{sh}'s original identity (member_id {member_id_hex}): they will inherit all app accounts keyed to @{sh}.\n\n"
+        ))?;
+    }
+    let verb = if cancel_on_fail { "cancels" } else { "skips" };
+    let mid = if include_mid { format!(" (member_id {member_id_hex})") } else { String::new() };
+    let prompt = format!("Type '{sh}' to confirm restoring @{sh}'s original identity{mid} [anything else {verb}]: ");
+    match prompt_exact_token(io, &prompt, handle)? {
+        PromptOutcome::Matched(_) => Ok(StepAction::Proceed),
+        PromptOutcome::Mismatch if cancel_on_fail => bail!("restore handle confirmation mismatch; canceled"),
+        PromptOutcome::Mismatch => {
+            io.write_prompt(&format!("Restore handle confirmation mismatch; skipping {}.\n", if is_backfill { "backfill" } else { "drop" }))?;
+            Ok(StepAction::Skip)
+        }
+        PromptOutcome::Eof if cancel_on_fail => bail!("canceled (EOF)"),
+        PromptOutcome::Eof => Ok(StepAction::Eof),
+    }
+}
+
+fn prompt_scanned_drop_decision<IO: ApprovePromptIo>(
+    io: &mut IO, item: &ScannedDoorItem, is_owner_device: bool, ctx: DropPromptCtx, shown_any: &mut bool,
+) -> anyhow::Result<DoorDropDecision> {
+    let is_fg = matches!(ctx, DropPromptCtx::ForegroundVerify | DropPromptCtx::ForegroundOwnDevice);
+    let write_sep = |io: &mut IO, shown: &mut bool| if is_fg { io.write_prompt("\n") } else { write_prompt_sep(io, shown) };
+
+    match &item.classification {
+        DropClassification::AddOwnBackfill { .. } => {
+            write_sep(io, shown_any)?;
+            io.write_prompt(&format_drop_summary_with_color(&item.drop, item.own_handle.as_deref(), Some("own-device (backfill)"), io.use_stderr_color()))?;
+            io.write_prompt(&format!(
+                "NOTE: device '{}' is already active in Layer-0 but missing its encrypted directory entry under the owner's handle.\n",
+                crate::tui::sanitize_single_line(&item.drop.knock.device_name),
+            ))?;
+            let outcome = prompt_typed_sas_outcome(io, &item.drop.sas, "Type the 6-digit verify code to backfill this device under the owner handle [anything else skips]: ")?;
+            Ok(match outcome {
+                PromptOutcome::Matched(code) => DoorDropDecision::Approve {
+                    typed_sas: Some(code),
+                    opts: CommitDropOptions::default(),
+                },
+                PromptOutcome::Mismatch => {
+                    io.write_prompt("Verification code mismatch; skipping own-device directory backfill.\n")?;
+                    DoorDropDecision::Skip
+                }
+                PromptOutcome::Eof => DoorDropDecision::Stop,
+            })
+        }
+        DropClassification::AddOwnPending { .. } => {
+            write_sep(io, shown_any)?;
+            let role = if is_owner_device { "desktop (hosting enabled)" } else { "own-device (forwarded to pen owner)" };
+            io.write_prompt(&format_drop_summary_with_color(&item.drop, item.own_handle.as_deref(), Some(role), io.use_stderr_color()))?;
+            let prompt = match ctx {
+                DropPromptCtx::ForegroundOwnDevice => POBOX_OWN_DEVICE_TYPED_SAS_PROMPT,
+                DropPromptCtx::InboxMember => POBOX_FORWARD_TYPED_SAS_PROMPT,
+                _ => POBOX_TYPED_SAS_PROMPT,
+            };
+            let fg_own = ctx == DropPromptCtx::ForegroundOwnDevice;
+            match prompt_sas_decision(io, &item.drop.sas, prompt)? {
+                SasDecision::Approve(code) => Ok(DoorDropDecision::Approve {
+                    typed_sas: Some(code),
+                    opts: CommitDropOptions::default(),
+                }),
+                SasDecision::Decline => { io.write_prompt("Declined own-device request.\n")?; Ok(DoorDropDecision::Decline) }
+                SasDecision::Skip => {
+                    io.write_prompt(if fg_own { "Canceled own-device pairing.\n" } else { "Skipped own-device request.\n" })?;
+                    Ok(if fg_own { DoorDropDecision::Stop } else { DoorDropDecision::Skip })
+                }
+                SasDecision::Mismatch => {
+                    io.write_prompt(if fg_own { "Verification code mismatch; own-device request NOT approved.\n" } else { "Verification code mismatch; skipping own-device request.\n" })?;
+                    Ok(if fg_own { DoorDropDecision::Stop } else { DoorDropDecision::Skip })
+                }
+                SasDecision::Eof => {
+                    if fg_own { io.write_prompt("Canceled own-device pairing.\n")?; }
+                    Ok(DoorDropDecision::Stop)
+                }
+            }
+        }
+        DropClassification::JoinBackfill { normalized_handle, is_owner_handle_collision, retired } => {
+            let confirm_owner_handle = if *is_owner_handle_collision {
+                if !is_fg { write_prompt_sep(io, shown_any)?; }
+                match prompt_owner_handle_confirm(io, normalized_handle, &item.drop.knock.device_name, true, false, is_fg, true)? {
+                    StepAction::Proceed => true,
+                    StepAction::Skip => return Ok(DoorDropDecision::Skip),
+                    StepAction::Eof => return Ok(DoorDropDecision::Stop),
+                }
+            } else { false };
+            let confirmed_restore_handle = if let RetiredHandleInspection::ActiveRestore { member_id_hex } = retired {
+                if !is_fg { write_prompt_sep(io, shown_any)?; }
+                match prompt_restore_handle_confirm(io, normalized_handle, member_id_hex, true, false, true, is_fg, false)? {
+                    StepAction::Proceed => Some(normalized_handle.clone()),
+                    StepAction::Skip => return Ok(DoorDropDecision::Skip),
+                    StepAction::Eof => return Ok(DoorDropDecision::Stop),
+                }
+            } else { None };
+            Ok(DoorDropDecision::Approve {
+                typed_sas: None,
+                opts: CommitDropOptions { confirm_owner_handle, confirmed_restore_handle, ..Default::default() },
+            })
+        }
+        DropClassification::JoinPending { normalized_handle, is_owner_handle_collision, retired } => {
+            write_sep(io, shown_any)?;
+            let role = join_role_label(item.drop.knock.wants_host, *is_owner_handle_collision, item.members_can_host);
+            io.write_prompt(&format_drop_summary_with_color(&item.drop, None, Some(role), io.use_stderr_color()))?;
+            if let RetiredHandleInspection::ActiveRestore { member_id_hex } = retired {
+                let sh = crate::tui::sanitize_single_line(normalized_handle);
+                io.write_prompt(&format!("\nWARNING: This approval RESTORES @{sh}'s original identity (member_id {member_id_hex}): they will inherit all app accounts keyed to @{sh}.\n\n"))?;
+            }
+            let typed_sas = match prompt_sas_decision(io, &item.drop.sas, POBOX_TYPED_SAS_PROMPT)? {
+                SasDecision::Approve(code) => code,
+                SasDecision::Decline => { io.write_prompt("Declined join request.\n")?; return Ok(DoorDropDecision::Decline); }
+                SasDecision::Skip => { io.write_prompt("Skipped join request.\n")?; return Ok(DoorDropDecision::Skip); }
+                SasDecision::Mismatch => {
+                    io.write_prompt(if is_fg { "Verification code mismatch; join request NOT approved.\n" } else { "Verification code mismatch; skipping join request.\n" })?;
+                    return Ok(DoorDropDecision::Skip);
+                }
+                SasDecision::Eof => return Ok(DoorDropDecision::Stop),
+            };
+            let confirmed_restore_handle = if let RetiredHandleInspection::ActiveRestore { member_id_hex } = retired {
+                match prompt_restore_handle_confirm(io, normalized_handle, member_id_hex, false, false, false, false, true)? {
+                    StepAction::Proceed => Some(normalized_handle.clone()),
+                    StepAction::Skip => return Ok(DoorDropDecision::Skip),
+                    StepAction::Eof => return Ok(DoorDropDecision::Stop),
+                }
+            } else { None };
+            let confirm_owner_handle = if *is_owner_handle_collision {
+                match prompt_owner_handle_confirm(io, normalized_handle, &item.drop.knock.device_name, false, false, true, true)? {
+                    StepAction::Proceed => true,
+                    StepAction::Skip => return Ok(DoorDropDecision::Skip),
+                    StepAction::Eof => return Ok(DoorDropDecision::Stop),
+                }
+            } else { false };
+            Ok(DoorDropDecision::Approve {
+                typed_sas: Some(typed_sas),
+                opts: CommitDropOptions { confirm_owner_handle, confirmed_restore_handle, ..Default::default() },
+            })
+        }
+        _ => Ok(DoorDropDecision::Skip),
+    }
+}
+
+struct CliForegroundDoorHandler<'a, IO> {
+    io: &'a mut IO,
+    mode: DoorScanMode,
+    pen_slug: String,
+    door_id: [u8; POBOX_ID_LEN],
+}
+
+impl<IO: ApprovePromptIo> DoorSessionHandler for CliForegroundDoorHandler<'_, IO> {
+    fn on_event(&mut self, event: DoorSessionEvent) -> anyhow::Result<()> {
+        match event {
+            DoorSessionEvent::Notice(notice) => emit_door_drop_notice(
+                self.io, &notice,
+                if self.mode == DoorScanMode::AutoApprove { NoticeStyle::AutoApprove } else { NoticeStyle::SilentAlreadyActive },
+            )?,
+            DoorSessionEvent::Committed(outcome) => {
+                let style = match self.mode {
+                    DoorScanMode::AutoApprove => CommitEmitStyle::ForegroundAutoApprove,
+                    DoorScanMode::OwnDevice { .. } => CommitEmitStyle::ForegroundOwnDevice,
+                    _ => CommitEmitStyle::ForegroundVerify,
+                };
+                let _ = emit_committed_drop_output(self.io, &outcome, &self.door_id, &self.pen_slug, style)?;
+            }
+            DoorSessionEvent::InvalidDropCeilingReached { invalid_drops_seen } => {
+                self.io.write_prompt(&format!("Warning: closing door after receiving {invalid_drops_seen} invalid drop(s).\n"))?;
+            }
+            DoorSessionEvent::TransientPollError(err) => {
+                let noun = if self.mode == DoorScanMode::AutoApprove { "joins" } else { "knocks" };
+                self.io.write_prompt(&format!("Warning: transient error polling for {noun} ({}); retrying...\n", crate::tui::sanitize_single_line(&err)))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn decide(&mut self, item: &ScannedDoorItem, is_owner_device: bool) -> anyhow::Result<DoorDropDecision> {
+        let ctx = if matches!(self.mode, DoorScanMode::OwnDevice { .. }) {
+            DropPromptCtx::ForegroundOwnDevice
+        } else {
+            DropPromptCtx::ForegroundVerify
+        };
+        prompt_scanned_drop_decision(self.io, item, is_owner_device, ctx, &mut false)
+    }
 }
 
 /// Runs `hogman open` to open a PO Box public drop-slot door and print the `hgd1.` key to stdout.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_pobox_open<IO: ApprovePromptIo>(
-    state_dir: &Path,
-    allow_insecure_http: bool,
-    json: bool,
-    pen: Option<&str>,
-    duration: Option<&str>,
-    max_drops: Option<u8>,
-    own_device: bool,
-    io: &mut IO,
+    state_dir: &Path, allow_insecure_http: bool, json: bool, pen: Option<&str>,
+    duration: Option<&str>, max_drops: Option<u8>, own_device: bool, io: &mut IO,
 ) -> anyhow::Result<OpenedPoboxDoor> {
     run_pobox_open_with_options(
-        state_dir,
-        allow_insecure_http,
-        json,
-        OpenDoorCliOptions {
-            pen,
-            duration,
-            max_drops,
-            own_device,
-            verify: false,
-            password_file: None,
-        },
+        state_dir, allow_insecure_http, json,
+        OpenDoorCliOptions { pen, duration, max_drops, own_device, verify: false, password_file: None },
         io,
-    )
-    .await
+    ).await
 }
 
 pub(super) async fn run_pobox_open_with_options<IO: ApprovePromptIo>(
-    state_dir: &Path,
-    allow_insecure_http: bool,
-    json: bool,
-    opts: OpenDoorCliOptions<'_>,
-    io: &mut IO,
+    state_dir: &Path, allow_insecure_http: bool, json: bool, opts: OpenDoorCliOptions<'_>, io: &mut IO,
 ) -> anyhow::Result<OpenedPoboxDoor> {
     let shutdown = super::runtime::ShutdownSignal::install();
     run_pobox_open_with_options_and_loop_controls(
-        state_dir,
-        allow_insecure_http,
-        json,
-        opts,
-        AUTO_APPROVE_POLL_INTERVAL,
-        AUTO_APPROVE_INVALID_DROP_CEILING,
-        None,
-        shutdown.wait(),
-        io,
-    )
-    .await
+        state_dir, allow_insecure_http, json, opts, AUTO_APPROVE_POLL_INTERVAL,
+        AUTO_APPROVE_INVALID_DROP_CEILING, None, shutdown.wait(), io,
+    ).await
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpenDoorMode {
-    ForegroundAutoApprove,
-    ForegroundVerify,
-    ForegroundOwnDevice,
-    NonBlocking,
-}
-
-fn emit_foreground_verify_opened_output<IO: ApprovePromptIo>(
-    opened: &OpenedPoboxDoor,
-    ttl_secs: i64,
-    max_approvals: usize,
-    io: &mut IO,
+fn emit_foreground_opened_output<IO: ApprovePromptIo>(
+    mode: OpenDoorMode, opened: &OpenedPoboxDoor, ttl_secs: i64, max_approvals: usize, io: &mut IO,
 ) -> io::Result<()> {
     let use_color = io.use_stdout_color();
-    let pen_styled = style::pen_name(
-        &crate::tui::sanitize_single_line(&opened.pen_slug),
-        use_color,
-    );
-    let dur_label = format_duration_brief(ttl_secs);
-    let cap_label = if max_approvals == 1 {
-        "single-use".to_owned()
-    } else {
-        format!("up to {max_approvals} joins")
-    };
-    io.write_output(&format!(
-        "Pen '{pen_styled}' is open for verified joins ({dur_label}, {cap_label}).\n\nSend this door key to the person/device joining:\n\n  {}\n\nThey run: hogman knock (paste the key at the prompt, then send you their 6-digit verify code)\n\nWaiting for incoming knocks... (Ctrl-C to close door)\n",
-        style::code(&opened.door_key, use_color),
-    ))
-}
-
-fn emit_foreground_own_device_opened_output<IO: ApprovePromptIo>(
-    opened: &OpenedPoboxDoor,
-    ttl_secs: i64,
-    io: &mut IO,
-) -> io::Result<()> {
-    let use_color = io.use_stdout_color();
-    let pen_styled = style::pen_name(
-        &crate::tui::sanitize_single_line(&opened.pen_slug),
-        use_color,
-    );
-    let dur_label = format_duration_brief(ttl_secs);
-    io.write_output(&format!(
-        "Own-device door opened for pen '{pen_styled}' (single-use, auto-closes in {dur_label}).\n\n  Door key: {}\n\nOn your other device:  hogman knock --stdin  (paste key; no handle needed)\n\nWaiting for incoming knocks... (Ctrl-C to close door)\n",
-        style::code(&opened.door_key, use_color),
-    ))
-}
-
-/// Runs the foreground interactive `open --verify` poll loop (`DoorKind::JoinPen`) requiring
-/// explicit typed 6-digit SAS confirmation for every knock (NO bare `y`, default skip, `d`
-/// declines and acks). Caller unconditionally closes the door and drops `sk_owner` on exit.
-#[allow(clippy::too_many_arguments)]
-async fn run_foreground_verify_door_loop<IO, FShutdown>(
-    store: &mut ClientStore,
-    hot: &dyn HotKeychainStore,
-    owner: &dyn OwnerKeyVaultStore,
-    client: &RegistryClient,
-    sk_owner: &hogman_dag::Ed25519SecretKey,
-    opened: &OpenedPoboxDoor,
-    cfg: AutoApproveLoopConfig,
-    shutdown: FShutdown,
-    io: &mut IO,
-) -> anyhow::Result<usize>
-where
-    IO: ApprovePromptIo,
-    FShutdown: std::future::Future<Output = ()>,
-{
-    if opened.door_kind != DoorKind::JoinPen {
-        bail!("refusing foreground verify loop for non-JoinPen door");
+    let pen_styled = style::pen_name(&crate::tui::sanitize_single_line(&opened.pen_slug), use_color);
+    let dur = format_duration_brief(ttl_secs);
+    match mode {
+        OpenDoorMode::ForegroundAutoApprove => emit_auto_approve_opened_output(opened, ttl_secs, max_approvals, io),
+        OpenDoorMode::ForegroundVerify => {
+            let cap = if max_approvals == 1 { "single-use".to_owned() } else { format!("up to {max_approvals} joins") };
+            io.write_output(&format!(
+                "Pen '{pen_styled}' is open for verified joins ({dur}, {cap}).\n\nSend this door key to the person/device joining:\n\n  {}\n\nThey run: hogman knock (paste the key at the prompt, then send you their 6-digit verify code)\n\nWaiting for incoming knocks... (Ctrl-C to close door)\n",
+                style::code(&opened.door_key, use_color),
+            ))
+        }
+        OpenDoorMode::ForegroundOwnDevice => io.write_output(&format!(
+            "Own-device door opened for pen '{pen_styled}' (single-use, auto-closes in {dur}).\n\n  Door key: {}\n\nOn your other device:  hogman knock --stdin  (paste key; no handle needed)\n\nWaiting for incoming knocks... (Ctrl-C to close door)\n",
+            style::code(&opened.door_key, use_color),
+        )),
+        OpenDoorMode::NonBlocking => Ok(()),
     }
-
-    tokio::pin!(shutdown);
-    let deadline = tokio::time::Instant::now() + cfg.ttl;
-    let mut approved_count = 0usize;
-    let mut invalid_drops_seen = 0usize;
-    let mut skipped_drop_ids: HashSet<[u8; 32]> = HashSet::new();
-    let mut last_poll_err: Option<String> = None;
-    let mut hit_eof = false;
-
-    loop {
-        match fetch_and_verify_door_drops(hot, client, sk_owner, &opened.door_id).await {
-            Ok(batch) => {
-                last_poll_err = None;
-                let mut drops_to_ack: Vec<[u8; 32]> = batch.invalid_drop_ids;
-                invalid_drops_seen = invalid_drops_seen.saturating_add(drops_to_ack.len());
-
-                let unskipped: Vec<VerifiedPoboxDrop> = batch
-                    .drops
-                    .into_iter()
-                    .filter(|d| !skipped_drop_ids.contains(&d.drop_id))
-                    .collect();
-
-                if !unskipped.is_empty() {
-                    let (mut state, mut hydrated) =
-                        sync_and_hydrate(store, hot, client, sk_owner, &opened.group_id).await?;
-                    reconcile_retired_handles_with_state(
-                        &state,
-                        &mut hydrated.snapshot,
-                        unix_now_secs(),
-                    );
-                    let owner_device_pk = store
-                        .get_pen(&opened.group_id)
-                        .map(|r| r.device_pubkey);
-                    let owner_handle = owner_device_pk.and_then(|pk| {
-                        hydrated
-                            .snapshot
-                            .members
-                            .get(&pk)
-                            .and_then(|m| normalize_member_handle(&m.handle).ok())
-                    });
-
-                    for drop in unskipped {
-                        let now_unix = unix_now_secs();
-                        let Some(current_rec) = store.get_pen(&opened.group_id).cloned() else {
-                            break;
-                        };
-                        match classify_door_drop(
-                            &drop,
-                            &current_rec,
-                            &state,
-                            &hydrated.snapshot,
-                            true,
-                            true,
-                            owner_handle.as_deref(),
-                            owner_handle.as_deref(),
-                            None,
-                            now_unix,
-                        ) {
-                            DropClassification::Ignore => continue,
-                            DropClassification::RejectAddOwnWantsHost => {
-                                drops_to_ack.push(drop.drop_id);
-                                invalid_drops_seen = invalid_drops_seen.saturating_add(1);
-                                io.write_prompt(&format!(
-                                    "Rejected AddOwnDevice drop for '{}': server/host role is forbidden.\n",
-                                    crate::tui::sanitize_single_line(&drop.knock.device_name),
-                                ))?;
-                            }
-                            DropClassification::AlreadyRevoked => {
-                                drops_to_ack.push(drop.drop_id);
-                                invalid_drops_seen = invalid_drops_seen.saturating_add(1);
-                                io.write_prompt(&format!(
-                                    "Skipping previously revoked device {} ({}).\n",
-                                    crate::tui::sanitize_single_line(&drop.knock.device_name),
-                                    drop.fingerprint,
-                                ))?;
-                            }
-                            DropClassification::AlreadyActiveInDirectory => {
-                                drops_to_ack.push(drop.drop_id);
-                            }
-                            DropClassification::RejectInvalidHandle(err) => {
-                                drops_to_ack.push(drop.drop_id);
-                                invalid_drops_seen = invalid_drops_seen.saturating_add(1);
-                                io.write_prompt(&format!(
-                                    "Skipping drop with invalid handle '{}': {}\n",
-                                    crate::tui::sanitize_single_line(&drop.knock.handle),
-                                    crate::tui::sanitize_single_line(&err.to_string()),
-                                ))?;
-                            }
-                            DropClassification::JoinBackfill {
-                                normalized_handle,
-                                is_owner_handle_collision,
-                                retired,
-                            } => {
-                                let confirm_owner_handle = if is_owner_handle_collision {
-                                    io.write_prompt(&format!(
-                                        "\nWARNING: backfilling directory entry for '{}' ({}) uses the owner's handle; host/server role must be OFF.\n\n",
-                                        crate::tui::sanitize_single_line(&normalized_handle),
-                                        crate::tui::sanitize_single_line(&drop.knock.device_name),
-                                    ))?;
-                                    match prompt_exact_token(
-                                        io,
-                                        "Type OWNER-HANDLE to backfill this device under the owner handle [anything else skips]: ",
-                                        "OWNER-HANDLE",
-                                    )? {
-                                        PromptOutcome::Matched(_) => true,
-                                        PromptOutcome::Mismatch => {
-                                            io.write_prompt(
-                                                "Owner-handle confirmation mismatch; skipping backfill.\n",
-                                            )?;
-                                            skipped_drop_ids.insert(drop.drop_id);
-                                            continue;
-                                        }
-                                        PromptOutcome::Eof => {
-                                            hit_eof = true;
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    false
-                                };
-                                let confirmed_restore_handle =
-                                    if let RetiredHandleInspection::ActiveRestore { member_id_hex } =
-                                        retired
-                                    {
-                                        let safe_handle =
-                                            crate::tui::sanitize_single_line(&normalized_handle);
-                                        io.write_prompt(&format!(
-                                            "\nWARNING: This approval RESTORES @{safe_handle}'s original identity (member_id {member_id_hex}): they will inherit all app accounts keyed to @{safe_handle}.\n\n"
-                                        ))?;
-                                        let prompt = format!(
-                                            "Type '{safe_handle}' to confirm restoring @{safe_handle}'s original identity [anything else skips]: "
-                                        );
-                                        match prompt_exact_token(io, &prompt, &normalized_handle)? {
-                                            PromptOutcome::Matched(_) => {
-                                                Some(normalized_handle.clone())
-                                            }
-                                            PromptOutcome::Mismatch => {
-                                                io.write_prompt(
-                                                    "Restore handle confirmation mismatch; skipping backfill.\n",
-                                                )?;
-                                                skipped_drop_ids.insert(drop.drop_id);
-                                                continue;
-                                            }
-                                            PromptOutcome::Eof => {
-                                                hit_eof = true;
-                                                break;
-                                            }
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                if let Ok(Some(_)) = backfill_join_drop_directory_if_missing(
-                                    store,
-                                    hot,
-                                    owner,
-                                    client,
-                                    sk_owner,
-                                    &state,
-                                    &mut hydrated,
-                                    &current_rec.device_pubkey,
-                                    &drop.knock.pk_device,
-                                    normalized_handle.clone(),
-                                    drop.knock.device_name.clone(),
-                                    confirm_owner_handle,
-                                    confirmed_restore_handle.as_deref(),
-                                )
-                                .await
-                                {
-                                    drops_to_ack.push(drop.drop_id);
-                                    io.write_output(&format!(
-                                        "Backfilled directory entry for '{}' ({}).\n",
-                                        crate::tui::sanitize_single_line(&normalized_handle),
-                                        crate::tui::sanitize_single_line(&drop.knock.device_name),
-                                    ))?;
-                                }
-                            }
-                            DropClassification::JoinPending {
-                                normalized_handle,
-                                is_owner_handle_collision,
-                                retired,
-                            } => {
-                                match &retired {
-                                    RetiredHandleInspection::Expired
-                                    | RetiredHandleInspection::Stale => {
-                                        let stale_key = matches!(
-                                            retired,
-                                            RetiredHandleInspection::Stale
-                                        )
-                                        .then(|| normalized_handle.clone());
-                                        store.mutate_pen_atomic(&opened.group_id, |updated_rec| {
-                                            updated_rec.prune_expired_pending_restores(now_unix);
-                                            if let Some(ref key) = stale_key {
-                                                updated_rec
-                                                    .pending_restored_member_ids
-                                                    .remove(key);
-                                            }
-                                            Ok(())
-                                        })?;
-                                    }
-                                    _ => {}
-                                }
-                                if let Some(block_err) =
-                                    retired.cli_block_error(&normalized_handle, &current_rec.pen_slug)
-                                {
-                                    io.write_prompt(&format!(
-                                        "{}\n",
-                                        crate::tui::sanitize_single_line(&block_err)
-                                    ))?;
-                                    skipped_drop_ids.insert(drop.drop_id);
-                                    continue;
-                                }
-
-                                let join_role = if is_owner_handle_collision {
-                                    "client-only (owner-handle collision)"
-                                } else if !drop.knock.wants_host {
-                                    "client-only"
-                                } else if !hydrated.snapshot.members_can_host {
-                                    "client-only (pen policy members_can_host=off)"
-                                } else {
-                                    "desktop (hosting enabled)"
-                                };
-                                io.write_prompt("\n")?;
-                                io.write_prompt(&format_drop_summary_with_color(
-                                    &drop,
-                                    None,
-                                    Some(join_role),
-                                    io.use_stderr_color(),
-                                ))?;
-                                if let RetiredHandleInspection::ActiveRestore {
-                                    ref member_id_hex,
-                                } = retired
-                                {
-                                    let safe_handle =
-                                        crate::tui::sanitize_single_line(&normalized_handle);
-                                    io.write_prompt(&format!(
-                                        "\nWARNING: This approval RESTORES @{safe_handle}'s original identity (member_id {member_id_hex}): they will inherit all app accounts keyed to @{safe_handle}.\n\n"
-                                    ))?;
-                                }
-
-                                match prompt_sas_decision(io, &drop.sas, POBOX_TYPED_SAS_PROMPT)? {
-                                    SasDecision::Approve => {}
-                                    SasDecision::Decline => {
-                                        drops_to_ack.push(drop.drop_id);
-                                        io.write_prompt("Declined join request.\n")?;
-                                        continue;
-                                    }
-                                    SasDecision::Skip => {
-                                        skipped_drop_ids.insert(drop.drop_id);
-                                        io.write_prompt("Skipped join request.\n")?;
-                                        continue;
-                                    }
-                                    SasDecision::Mismatch => {
-                                        skipped_drop_ids.insert(drop.drop_id);
-                                        io.write_prompt(
-                                            "Verification code mismatch; join request NOT approved.\n",
-                                        )?;
-                                        continue;
-                                    }
-                                    SasDecision::Eof => {
-                                        hit_eof = true;
-                                        break;
-                                    }
-                                }
-
-                                let confirmed_restore_handle =
-                                    if let RetiredHandleInspection::ActiveRestore { member_id_hex } =
-                                        retired
-                                    {
-                                        let safe_handle =
-                                            crate::tui::sanitize_single_line(&normalized_handle);
-                                        let prompt = format!(
-                                            "Type '{safe_handle}' to confirm restoring @{safe_handle}'s original identity (member_id {member_id_hex}) [anything else skips]: "
-                                        );
-                                        match prompt_exact_token(io, &prompt, &normalized_handle)? {
-                                            PromptOutcome::Matched(_) => {
-                                                Some(normalized_handle.clone())
-                                            }
-                                            PromptOutcome::Mismatch => {
-                                                io.write_prompt(
-                                                    "Restore handle confirmation mismatch; skipping drop.\n",
-                                                )?;
-                                                skipped_drop_ids.insert(drop.drop_id);
-                                                continue;
-                                            }
-                                            PromptOutcome::Eof => {
-                                                hit_eof = true;
-                                                break;
-                                            }
-                                        }
-                                    } else {
-                                        None
-                                    };
-
-                                let confirm_owner_handle = if is_owner_handle_collision {
-                                    io.write_prompt(&format!(
-                                        "\nWARNING: knock for '{}' uses the owner's handle; host/server role will be forced OFF.\n\n",
-                                        crate::tui::sanitize_single_line(&normalized_handle),
-                                    ))?;
-                                    match prompt_exact_token(
-                                        io,
-                                        "Type OWNER-HANDLE to approve this device under the owner handle [anything else skips]: ",
-                                        "OWNER-HANDLE",
-                                    )? {
-                                        PromptOutcome::Matched(_) => true,
-                                        PromptOutcome::Mismatch => {
-                                            io.write_prompt(
-                                                "Owner-handle confirmation mismatch; skipping drop.\n",
-                                            )?;
-                                            skipped_drop_ids.insert(drop.drop_id);
-                                            continue;
-                                        }
-                                        PromptOutcome::Eof => {
-                                            hit_eof = true;
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    false
-                                };
-
-                                let approved = approve_pobox_join_drop(
-                                    store,
-                                    hot,
-                                    owner,
-                                    client,
-                                    sk_owner,
-                                    &drop,
-                                    true,
-                                    false,
-                                    None,
-                                    confirm_owner_handle,
-                                    confirmed_restore_handle.as_deref(),
-                                    false,
-                                )
-                                .await?;
-                                io.write_output(&format!(
-                                    "Approved '{}' ({}) for pen '{}'.\n",
-                                    crate::tui::sanitize_single_line(&approved.handle),
-                                    crate::tui::sanitize_single_line(&approved.device_name),
-                                    crate::tui::sanitize_single_line(&approved.pen_slug),
-                                ))?;
-                                approved_count += 1;
-                                if approved_count >= cfg.max_approvals {
-                                    break;
-                                }
-                                (state, hydrated) = sync_and_hydrate(
-                                    store,
-                                    hot,
-                                    client,
-                                    sk_owner,
-                                    &opened.group_id,
-                                )
-                                .await?;
-                                reconcile_retired_handles_with_state(
-                                    &state,
-                                    &mut hydrated.snapshot,
-                                    unix_now_secs(),
-                                );
-                            }
-                            _ => continue,
-                        }
-                    }
-                }
-
-                if !drops_to_ack.is_empty()
-                    && let Err(err) = ack_pobox_door_drops(
-                        client,
-                        sk_owner,
-                        &opened.group_id,
-                        &opened.door_id,
-                        &drops_to_ack,
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        group_id = %opened.group_id.to_hex(),
-                        %err,
-                        "failed acknowledging declined/invalid drops during foreground verify loop"
-                    );
-                }
-
-                if hit_eof || approved_count >= cfg.max_approvals {
-                    break;
-                }
-                if invalid_drops_seen >= cfg.invalid_drop_ceiling {
-                    io.write_prompt(&format!(
-                        "Warning: closing door after receiving {invalid_drops_seen} invalid drop(s).\n"
-                    ))?;
-                    break;
-                }
-            }
-            Err(err)
-                if err
-                    .downcast_ref::<RegistryClientError>()
-                    .and_then(RegistryClientError::http_status)
-                    == Some(404) =>
-            {
-                break;
-            }
-            Err(err) => {
-                let msg = crate::tui::sanitize_single_line(&err.to_string());
-                if last_poll_err.as_deref() != Some(msg.as_str()) {
-                    io.write_prompt(&format!(
-                        "Warning: transient error polling for knocks ({msg}); retrying...\n"
-                    ))?;
-                    last_poll_err = Some(msg);
-                }
-            }
-        }
-
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::select! {
-            biased;
-            _ = &mut shutdown => break,
-            _ = tokio::time::sleep_until(deadline) => break,
-            _ = tokio::time::sleep(cfg.poll_interval) => {}
-        }
-    }
-
-    Ok(approved_count)
-}
-
-/// Runs the foreground interactive `open --own-device` poll loop (`DoorKind::AddOwnDevice`,
-/// single-use) strictly using `sk_member` with ZERO upfront `HGO1` unlock.
-/// - Non-owner member: forwards verified drop to pen owner via `forward_device_add_to_owner`.
-/// - Owner: lazily unlocks `HGO1` ONLY at commit after exact 6-digit SAS matches, then drops
-///   `sk_owner` immediately. On decline/cancel/timeout/EOF before commit, closes door using
-///   `sk_member` with ZERO `HGO1` prompt!
-///
-/// Returns `(completed_count, door_already_closed)`.
-#[allow(clippy::too_many_arguments)]
-async fn run_foreground_own_device_door_loop<IO, FShutdown>(
-    store: &mut ClientStore,
-    hot: &dyn HotKeychainStore,
-    owner: &OwnerKeyVault,
-    client: &RegistryClient,
-    sk_member: &hogman_dag::Ed25519SecretKey,
-    opened: &OpenedPoboxDoor,
-    cfg: AutoApproveLoopConfig,
-    password_file: Option<&Path>,
-    shutdown: FShutdown,
-    io: &mut IO,
-) -> anyhow::Result<(usize, bool)>
-where
-    IO: ApprovePromptIo,
-    FShutdown: std::future::Future<Output = ()>,
-{
-    if opened.door_kind != DoorKind::AddOwnDevice {
-        bail!("refusing foreground own-device loop for non-AddOwnDevice door");
-    }
-
-    tokio::pin!(shutdown);
-    let deadline = tokio::time::Instant::now() + cfg.ttl;
-    let mut completed_count = 0usize;
-    let mut door_already_closed = false;
-    let mut invalid_drops_seen = 0usize;
-    let skipped_drop_ids: HashSet<[u8; 32]> = HashSet::new();
-    let mut last_poll_err: Option<String> = None;
-    let mut stop_loop = false;
-
-    loop {
-        match fetch_and_verify_door_drops(hot, client, sk_member, &opened.door_id).await {
-            Ok(batch) => {
-                last_poll_err = None;
-                let mut drops_to_ack: Vec<[u8; 32]> = batch.invalid_drop_ids;
-                invalid_drops_seen = invalid_drops_seen.saturating_add(drops_to_ack.len());
-
-                let unskipped: Vec<VerifiedPoboxDrop> = batch
-                    .drops
-                    .into_iter()
-                    .filter(|d| !skipped_drop_ids.contains(&d.drop_id))
-                    .collect();
-
-                if !unskipped.is_empty() {
-                    let (state, hydrated) =
-                        sync_and_hydrate(store, hot, client, sk_member, &opened.group_id).await?;
-                    let Some(current_rec) = store.get_pen(&opened.group_id).cloned() else {
-                        break;
-                    };
-                    let is_owner_device = is_local_pen_owner(store, owner, opened.group_id);
-                    let own_handle = hydrated
-                        .snapshot
-                        .members
-                        .get(&current_rec.device_pubkey)
-                        .and_then(|m| normalize_member_handle(&m.handle).ok());
-
-                    for drop in unskipped {
-                        let now_unix = unix_now_secs();
-                        match classify_door_drop(
-                            &drop,
-                            &current_rec,
-                            &state,
-                            &hydrated.snapshot,
-                            is_owner_device,
-                            is_owner_device,
-                            own_handle.as_deref(),
-                            is_owner_device.then_some(own_handle.as_deref()).flatten(),
-                            (!is_owner_device).then_some(sk_member.public_key()),
-                            now_unix,
-                        ) {
-                            DropClassification::Ignore => continue,
-                            DropClassification::RejectAddOwnWantsHost => {
-                                drops_to_ack.push(drop.drop_id);
-                                invalid_drops_seen = invalid_drops_seen.saturating_add(1);
-                                io.write_prompt(&format!(
-                                    "Rejected AddOwnDevice drop for '{}': server/host role is forbidden.\n",
-                                    crate::tui::sanitize_single_line(&drop.knock.device_name),
-                                ))?;
-                            }
-                            DropClassification::AlreadyRevoked => {
-                                drops_to_ack.push(drop.drop_id);
-                                invalid_drops_seen = invalid_drops_seen.saturating_add(1);
-                                io.write_prompt(&format!(
-                                    "Skipping previously revoked device {} ({}).\n",
-                                    crate::tui::sanitize_single_line(&drop.knock.device_name),
-                                    drop.fingerprint,
-                                ))?;
-                            }
-                            DropClassification::AlreadyActiveInDirectory => {
-                                drops_to_ack.push(drop.drop_id);
-                            }
-                            DropClassification::AddOwnPending { .. } => {
-                                let role_label = if is_owner_device {
-                                    "desktop (hosting enabled)"
-                                } else {
-                                    "own-device (forwarded to pen owner)"
-                                };
-                                io.write_prompt("\n")?;
-                                io.write_prompt(&format_drop_summary_with_color(
-                                    &drop,
-                                    own_handle.as_deref(),
-                                    Some(role_label),
-                                    io.use_stderr_color(),
-                                ))?;
-                                match prompt_sas_decision(
-                                    io,
-                                    &drop.sas,
-                                    POBOX_OWN_DEVICE_TYPED_SAS_PROMPT,
-                                )? {
-                                    SasDecision::Approve => {}
-                                    SasDecision::Decline => {
-                                        drops_to_ack.push(drop.drop_id);
-                                        io.write_prompt("Declined own-device request.\n")?;
-                                        stop_loop = true;
-                                        break;
-                                    }
-                                    SasDecision::Skip | SasDecision::Eof => {
-                                        io.write_prompt("Canceled own-device pairing.\n")?;
-                                        stop_loop = true;
-                                        break;
-                                    }
-                                    SasDecision::Mismatch => {
-                                        io.write_prompt(
-                                            "Verification code mismatch; own-device request NOT approved.\n",
-                                        )?;
-                                        stop_loop = true;
-                                        break;
-                                    }
-                                }
-
-                                if !is_owner_device {
-                                    let out = forward_device_add_to_owner(
-                                        store, hot, client, sk_member, &drop, true,
-                                    )
-                                    .await?;
-                                    completed_count += 1;
-                                    door_already_closed = out.door_closed;
-                                    let safe_dev =
-                                        crate::tui::sanitize_single_line(&out.device_name);
-                                    let safe_slug =
-                                        crate::tui::sanitize_single_line(&current_rec.pen_slug);
-                                    io.write_output(&format!(
-                                        "Forwarded device-add request for '{safe_dev}' to the pen owner for approval in pen '{safe_slug}'.\nThe pen owner can approve it with: hogman inbox approve --pen {safe_slug}\n",
-                                    ))?;
-                                    stop_loop = true;
-                                    break;
-                                }
-
-                                // Owner commit: lazily unlock HGO1 ONLY AFTER exact 6-digit SAS matched!
-                                let pw_source =
-                                    super::owner_unlock::PasswordSource::InteractiveOrFile {
-                                        password_file,
-                                        interactive: io.is_interactive(),
-                                    };
-                                super::owner_unlock::reconcile_and_unlock_pen_record(
-                                    store,
-                                    owner,
-                                    opened.group_id,
-                                    true,
-                                    &pw_source,
-                                )?;
-                                let sk_owner = load_owner_secret_key(owner, opened.group_id)?;
-                                let approved_res = approve_pobox_owner_own_device_drop(
-                                    store,
-                                    hot,
-                                    owner,
-                                    client,
-                                    &sk_owner,
-                                    sk_member,
-                                    &drop,
-                                    true,
-                                    false,
-                                )
-                                .await;
-                                std::mem::drop(sk_owner);
-                                let approved = approved_res?;
-                                completed_count += 1;
-                                door_already_closed = approved.door_closed;
-                                let safe_handle =
-                                    crate::tui::sanitize_single_line(&approved.handle);
-                                let safe_device =
-                                    crate::tui::sanitize_single_line(&approved.device_name);
-                                let safe_pen =
-                                    crate::tui::sanitize_single_line(&approved.pen_slug);
-                                io.write_output(&format!(
-                                    "Approved '{safe_handle}' ({safe_device}) for pen '{safe_pen}'.\n"
-                                ))?;
-                                stop_loop = true;
-                                break;
-                            }
-                            _ => continue,
-                        }
-                    }
-                }
-
-                if !door_already_closed
-                    && !drops_to_ack.is_empty()
-                    && let Err(err) = ack_pobox_door_drops(
-                        client,
-                        sk_member,
-                        &opened.group_id,
-                        &opened.door_id,
-                        &drops_to_ack,
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        group_id = %opened.group_id.to_hex(),
-                        %err,
-                        "failed acknowledging declined/invalid drops during foreground own-device loop"
-                    );
-                }
-
-                if stop_loop {
-                    break;
-                }
-                if invalid_drops_seen >= cfg.invalid_drop_ceiling {
-                    io.write_prompt(&format!(
-                        "Warning: closing door after receiving {invalid_drops_seen} invalid drop(s).\n"
-                    ))?;
-                    break;
-                }
-            }
-            Err(err)
-                if err
-                    .downcast_ref::<RegistryClientError>()
-                    .and_then(RegistryClientError::http_status)
-                    == Some(404) =>
-            {
-                door_already_closed = true;
-                break;
-            }
-            Err(err) => {
-                let msg = crate::tui::sanitize_single_line(&err.to_string());
-                if last_poll_err.as_deref() != Some(msg.as_str()) {
-                    io.write_prompt(&format!(
-                        "Warning: transient error polling for knocks ({msg}); retrying...\n"
-                    ))?;
-                    last_poll_err = Some(msg);
-                }
-            }
-        }
-
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::select! {
-            biased;
-            _ = &mut shutdown => break,
-            _ = tokio::time::sleep_until(deadline) => break,
-            _ = tokio::time::sleep(cfg.poll_interval) => {}
-        }
-    }
-
-    Ok((completed_count, door_already_closed))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_pobox_open_with_options_and_loop_controls<IO, FShutdown>(
-    state_dir: &Path,
-    allow_insecure_http: bool,
-    json: bool,
-    opts: OpenDoorCliOptions<'_>,
-    poll_interval: Duration,
-    invalid_drop_ceiling: usize,
-    loop_ttl_override: Option<Duration>,
-    shutdown: FShutdown,
-    io: &mut IO,
+    state_dir: &Path, allow_insecure_http: bool, json: bool, opts: OpenDoorCliOptions<'_>,
+    poll_interval: Duration, invalid_drop_ceiling: usize, loop_ttl_override: Option<Duration>,
+    shutdown: FShutdown, io: &mut IO,
 ) -> anyhow::Result<OpenedPoboxDoor>
 where
-    IO: ApprovePromptIo,
-    FShutdown: std::future::Future<Output = ()>,
+    IO: ApprovePromptIo, FShutdown: std::future::Future<Output = ()>,
 {
-    if opts.verify && opts.own_device {
-        bail!("--verify and --own-device cannot be combined");
-    }
-    let foreground_tty = !json && io.is_foreground_tty();
-    let mode = if !foreground_tty {
-        OpenDoorMode::NonBlocking
-    } else if opts.own_device {
-        OpenDoorMode::ForegroundOwnDevice
-    } else if opts.verify {
-        OpenDoorMode::ForegroundVerify
-    } else {
-        OpenDoorMode::ForegroundAutoApprove
-    };
-    let auto_approve = mode == OpenDoorMode::ForegroundAutoApprove;
-
-    let ttl_secs = if auto_approve {
-        let parsed = match opts.duration {
-            Some(raw) => parse_pobox_door_ttl(Some(raw))?,
-            None => DEFAULT_AUTO_APPROVE_DOOR_TTL_SECS,
-        };
-        if parsed > MAX_AUTO_APPROVE_DOOR_TTL_SECS {
-            bail!(
-                "auto-approve doors are capped at 15m (got {}); use --verify for longer doors",
-                format_duration_brief(parsed)
-            );
-        }
-        parsed
-    } else {
-        parse_pobox_door_ttl(opts.duration)?
-    };
-    let effective_max_drops = if auto_approve {
-        Some(opts.max_drops.unwrap_or(DEFAULT_AUTO_APPROVE_MAX_DROPS))
-    } else {
-        opts.max_drops
-    };
+    let policy = resolve_open_door_policy(
+        opts.verify, opts.own_device, !json && io.is_foreground_tty(), opts.duration, opts.max_drops,
+    )?;
+    let (mode, ttl_secs) = (policy.mode, policy.ttl_secs);
 
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
     let hot = open_hot_keychain(state_dir)?;
-    let owner_cache = if matches!(
-        mode,
-        OpenDoorMode::ForegroundAutoApprove | OpenDoorMode::ForegroundVerify
-    ) {
-        // Keep session cache alive across the foreground door so directory metadata helpers
-        // never hit the 5m idle timeout; `sk_owner` itself is also held directly on the
-        // foreground stack and zeroized on exit.
+    let owner_cache = if matches!(mode, OpenDoorMode::ForegroundAutoApprove | OpenDoorMode::ForegroundVerify) {
         let fg_secs = (ttl_secs.max(1) as u64).saturating_add(60);
-        std::sync::Arc::new(OwnerUnlockCache::with_timeouts(
-            Duration::from_secs(fg_secs),
-            Duration::from_secs(fg_secs.max(30 * 60)),
-        ))
+        std::sync::Arc::new(OwnerUnlockCache::with_timeouts(Duration::from_secs(fg_secs), Duration::from_secs(fg_secs.max(30 * 60))))
     } else {
         std::sync::Arc::new(OwnerUnlockCache::new())
     };
     let owner = open_owner_vault_with_cache(state_dir, owner_cache)?;
     let _ = sweep_expired_doors(&store, &hot)?;
     let config = load_config(state_dir, allow_insecure_http)?;
-    let resolved = resolve_effective_pen_or_pick_with_io(
-        &store,
-        &config,
-        opts.pen,
-        true,
-        json,
-        opts.password_file,
-        io,
-    )?;
+    let resolved = resolve_effective_pen_or_pick_with_io(&store, &config, opts.pen, true, json, opts.password_file, io)?;
 
-    // Pre-unlock password-sealed owner vault BEFORE starting the stderr spinner so the
-    // 100 ms spinner never corrupts an interactive password prompt (`I-137` §4.2 #4).
-    // Skipped for `--own-device` (signed strictly with `sk_transport`, zero `HGO1` unlock!)
-    // and regular members / retired former owners (`require_active_owner = false`).
     if !opts.own_device && let Ok(rec) = resolve_pen(&store, &resolved.pen) {
         let gid = rec.group_id;
         let pw_source = super::owner_unlock::PasswordSource::InteractiveOrFile {
-            password_file: opts.password_file,
-            interactive: io.is_interactive() && !json,
+            password_file: opts.password_file, interactive: io.is_interactive() && !json,
         };
-        super::owner_unlock::reconcile_and_unlock_pen_record(
-            &mut store,
-            &owner,
-            gid,
-            false,
-            &pw_source,
-        )?;
+        super::owner_unlock::reconcile_and_unlock_pen_record(&mut store, &owner, gid, false, &pw_source)?;
     }
 
     let spin_label = format!("Opening door for '{}'...", resolved.pen);
     let opened = run_with_stderr_spinner(
-        !json && io.is_stderr_tty(),
-        &spin_label,
-        open_pobox_door(
-            &mut store,
-            &hot,
-            &owner,
-            &resolved.pen,
-            ttl_secs,
-            effective_max_drops,
-            opts.own_device,
-            allow_insecure_http,
-        ),
-    )
-    .await?;
+        !json && io.is_stderr_tty(), &spin_label,
+        open_pobox_door(&mut store, &hot, &owner, &resolved.pen, ttl_secs, policy.effective_max_drops, opts.own_device, allow_insecure_http),
+    ).await?;
 
-    match mode {
-        OpenDoorMode::NonBlocking => {
-            let dur_label = format_duration_brief(ttl_secs);
-            emit_opened_door_output(
-                &opened,
-                &dur_label,
-                false,
-                is_local_pen_owner(&store, &owner, opened.group_id),
-                json,
-                io,
-            )?;
-            return Ok(opened);
-        }
-        OpenDoorMode::ForegroundOwnDevice => {
-            let rec = match resolve_pen(&store, &opened.group_id.to_hex()) {
-                Ok(rec) => rec.clone(),
-                Err(err) => {
-                    let _ = delete_door_secret(&store, &hot, &opened.door_id);
-                    return Err(err);
-                }
-            };
-            let master_seed = match load_or_init_master_seed(&hot) {
-                Ok(seed) => seed,
-                Err(err) => {
-                    let _ = delete_door_secret(&store, &hot, &opened.door_id);
-                    return Err(err);
-                }
-            };
-            let sk_member = derive_pen_transport_key(&master_seed, &opened.group_id);
-            let client = match RegistryClient::for_state_dir(
-                state_dir,
-                rec.registry_url.clone(),
-                allow_insecure_http,
-            ) {
-                Ok(client) => client,
-                Err(err) => {
-                    let _ = delete_door_secret(&store, &hot, &opened.door_id);
-                    return Err(err.into());
-                }
-            };
-            let loop_res = match emit_foreground_own_device_opened_output(&opened, ttl_secs, io) {
-                Ok(()) => {
-                    run_foreground_own_device_door_loop(
-                        &mut store,
-                        &hot,
-                        &owner,
-                        &client,
-                        &sk_member,
-                        &opened,
-                        AutoApproveLoopConfig {
-                            max_approvals: 1,
-                            invalid_drop_ceiling,
-                            poll_interval,
-                            ttl: loop_ttl_override
-                                .unwrap_or_else(|| Duration::from_secs(ttl_secs.max(1) as u64)),
-                        },
-                        opts.password_file,
-                        shutdown,
-                        io,
-                    )
-                    .await
-                }
-                Err(err) => Err(err.into()),
-            };
-
-            let already_closed = loop_res.as_ref().is_ok_and(|(_, closed)| *closed);
-            if !already_closed
-                && let Err(close_err) = close_pobox_door(
-                    &mut store,
-                    &hot,
-                    &client,
-                    &sk_member,
-                    &opened.group_id,
-                    &opened.door_id,
-                )
-                .await
-            {
-                let short_door = &hex::encode(opened.door_id)[..8];
-                let _ = io.write_prompt(&format!(
-                    "Warning: failed closing door {short_door} on registry ({}); local door secret wiped. Run `hogman open --close --pen {}` if needed.\n",
-                    crate::tui::sanitize_single_line(&close_err.to_string()),
-                    crate::tui::sanitize_single_line(&opened.pen_slug),
-                ));
-            }
-
-            return match loop_res {
-                Ok((completed, _)) => {
-                    if completed == 0 {
-                        io.write_output("Door closed.\n")?;
-                    }
-                    Ok(opened)
-                }
-                Err(err) => {
-                    let _ = io.write_output("Door closed.\n");
-                    Err(err)
-                }
-            };
-        }
-        OpenDoorMode::ForegroundAutoApprove | OpenDoorMode::ForegroundVerify => {}
+    if mode == OpenDoorMode::NonBlocking {
+        emit_opened_door_output(&opened, &format_duration_brief(ttl_secs), false, is_local_pen_owner(&store, &owner, opened.group_id), json, io)?;
+        return Ok(opened);
     }
 
-    // Foreground JoinPen modes (`ForegroundAutoApprove` or `ForegroundVerify`).
-    let sk_owner = match load_owner_secret_key(&owner, opened.group_id) {
-        Ok(sk) => sk,
-        Err(err) => {
-            let _ = delete_door_secret(&store, &hot, &opened.door_id);
-            return Err(err);
-        }
-    };
-    let rec = match resolve_pen(&store, &opened.group_id.to_hex()) {
-        Ok(rec) => rec.clone(),
-        Err(err) => {
-            let _ = delete_door_secret(&store, &hot, &opened.door_id);
-            drop(sk_owner);
-            return Err(err);
-        }
-    };
-    let client = match RegistryClient::for_state_dir(
-        state_dir,
-        rec.registry_url.clone(),
-        allow_insecure_http,
-    ) {
-        Ok(client) => client,
-        Err(err) => {
-            let _ = delete_door_secret(&store, &hot, &opened.door_id);
-            drop(sk_owner);
-            return Err(err.into());
-        }
-    };
-    let max_approvals = usize::from(opened.max_drops);
-    let loop_cfg = AutoApproveLoopConfig {
-        max_approvals,
-        invalid_drop_ceiling,
-        poll_interval,
-        ttl: loop_ttl_override.unwrap_or_else(|| Duration::from_secs(ttl_secs.max(1) as u64)),
-    };
-    let loop_res = if mode == OpenDoorMode::ForegroundVerify {
-        match emit_foreground_verify_opened_output(
-            &opened,
-            ttl_secs,
-            max_approvals,
-            io,
-        ) {
-            Ok(()) => {
-                run_foreground_verify_door_loop(
-                    &mut store,
-                    &hot,
-                    &owner,
-                    &client,
-                    &sk_owner,
-                    &opened,
-                    loop_cfg,
-                    shutdown,
-                    io,
-                )
-                .await
-            }
-            Err(err) => Err(err.into()),
-        }
-    } else {
-        match emit_auto_approve_opened_output(
-            &opened,
-            ttl_secs,
-            max_approvals,
-            io,
-        ) {
-            Ok(()) => {
-                run_auto_approve_door_loop(
-                    &mut store,
-                    &hot,
-                    &owner,
-                    &client,
-                    &sk_owner,
-                    &opened,
-                    loop_cfg,
-                    shutdown,
-                    io,
-                )
-                .await
-            }
-            Err(err) => Err(err.into()),
-        }
+    let setup = (|| -> anyhow::Result<_> {
+        let rec = resolve_pen(&store, &opened.group_id.to_hex())?.clone();
+        let client = RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
+        let (sk_poll, scan_mode) = if mode == OpenDoorMode::ForegroundOwnDevice {
+            let sk = derive_pen_transport_key(&load_or_init_master_seed(&hot)?, &opened.group_id);
+            let pk = sk.public_key();
+            (sk, DoorScanMode::OwnDevice { is_owner_device: false, member_pk: pk })
+        } else {
+            let sk = load_owner_secret_key(&owner, opened.group_id)?;
+            (sk, if mode == OpenDoorMode::ForegroundVerify { DoorScanMode::VerifyJoin } else { DoorScanMode::AutoApprove })
+        };
+        Ok((rec, client, sk_poll, scan_mode))
+    })();
+    let (rec, client, sk_poll, scan_mode) = match setup {
+        Ok(v) => v,
+        Err(err) => { let _ = delete_door_secret(&store, &hot, &opened.door_id); return Err(err); }
     };
 
-    // Guaranteed cleanup on EVERY exit path (`Ctrl-C` / `SIGTERM` / EOF / timeout / max reached / error):
-    if let Err(close_err) = close_pobox_door(
-        &mut store,
-        &hot,
-        &client,
-        &sk_owner,
-        &opened.group_id,
-        &opened.door_id,
-    )
-    .await
+    let max_approvals = if mode == OpenDoorMode::ForegroundOwnDevice { 1 } else { usize::from(opened.max_drops) };
+    let loop_cfg = DoorPollLoopConfig {
+        max_approvals, invalid_drop_ceiling, poll_interval,
+        ttl: loop_ttl_override.unwrap_or_else(|| Duration::from_secs(ttl_secs.max(1) as u64)),
+    };
+    let interactive = io.is_interactive();
+    let group_id = opened.group_id;
+    let loop_res = match emit_foreground_opened_output(mode, &opened, ttl_secs, max_approvals, io) {
+        Ok(()) => {
+            let mut handler = CliForegroundDoorHandler {
+                io, mode: scan_mode, pen_slug: rec.pen_slug.clone(), door_id: opened.door_id,
+            };
+            run_foreground_door_session(
+                &mut store, &hot, &owner, &client, &sk_poll, &opened, scan_mode, loop_cfg, shutdown,
+                &mut handler,
+                |store, owner| {
+                    if mode == OpenDoorMode::ForegroundOwnDevice {
+                        let pw_source = super::owner_unlock::PasswordSource::InteractiveOrFile {
+                            password_file: opts.password_file, interactive,
+                        };
+                        super::owner_unlock::reconcile_and_unlock_pen_record(store, owner, group_id, true, &pw_source)?;
+                        load_owner_secret_key(owner, group_id)
+                    } else {
+                        Ok(sk_poll.clone())
+                    }
+                },
+            ).await
+        }
+        Err(err) => Err(err.into()),
+    };
+
+    let already_closed = mode == OpenDoorMode::ForegroundOwnDevice && loop_res.as_ref().is_ok_and(|o| o.door_already_closed);
+    if !already_closed
+        && let Err(close_err) = close_pobox_door(&mut store, &hot, &client, &sk_poll, &opened.group_id, &opened.door_id).await
     {
         let short_door = &hex::encode(opened.door_id)[..8];
         let _ = io.write_prompt(&format!(
@@ -1889,17 +905,18 @@ where
             crate::tui::sanitize_single_line(&opened.pen_slug),
         ));
     }
-    drop(sk_owner);
+    drop(sk_poll);
 
     match loop_res {
-        Ok(approved_count) => {
-            io.write_output(&format!("Door closed ({approved_count} joined).\n"))?;
+        Ok(outcome) => {
+            if mode == OpenDoorMode::ForegroundOwnDevice {
+                if outcome.completed_count == 0 { io.write_output("Door closed.\n")?; }
+            } else {
+                io.write_output(&format!("Door closed ({} joined).\n", outcome.completed_count))?;
+            }
             Ok(opened)
         }
-        Err(err) => {
-            let _ = io.write_output("Door closed.\n");
-            Err(err)
-        }
+        Err(err) => { let _ = io.write_output("Door closed.\n"); Err(err) }
     }
 }
 
@@ -1921,89 +938,50 @@ pub async fn run_pobox_open_show<IO: ApprovePromptIo>(
         resolve_effective_pen_or_pick_with_io(&store, &config, pen, true, json, None, io)?;
     let rec = resolve_pen(&store, &resolved.pen)?.clone();
 
-    let now_unix = unix_now_secs();
-    let target_gid_hex = rec.group_id.to_hex();
-    let mut entries: Vec<_> = list_door_index(&store)?
-        .into_iter()
-        .filter(|e| e.group_id_hex == target_gid_hex && e.expires_at_unix > now_unix)
-        .collect();
-    entries.sort_by(|a, b| {
-        b.expires_at_unix
-            .cmp(&a.expires_at_unix)
-            .then_with(|| a.door_id_hex.cmp(&b.door_id_hex))
-    });
-
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
     let spin_enabled = !json && io.is_stderr_tty();
     let spin_label = format!("Checking open door for '{}'...", rec.pen_slug);
 
-    let mut saw_missing_secret = false;
-    let mut cleaned_remote_closed = false;
-    let mut found: Option<OpenedPoboxDoor> = None;
+    let lookup = run_with_stderr_spinner(
+        spin_enabled,
+        &spin_label,
+        find_live_open_door_for_pen(&store, &hot, &client, rec.group_id, unix_now_secs()),
+    )
+    .await?;
 
-    for entry in entries {
-        let Ok(door_id) = parse_door_id_hex(&entry.door_id_hex) else {
-            continue;
-        };
-        match run_with_stderr_spinner(
-            spin_enabled,
-            &spin_label,
-            check_persisted_door_liveness(&store, &hot, &client, rec.group_id, &door_id),
-        )
-        .await?
-        {
-            PersistedDoorLiveness::MissingLocalSecret => saw_missing_secret = true,
-            PersistedDoorLiveness::RemoteClosedOrExpired => cleaned_remote_closed = true,
-            PersistedDoorLiveness::Live(reconstructed) => {
-                found = Some(reconstructed);
-                break;
-            }
-            PersistedDoorLiveness::LiveUnverified { door, error } => {
-                io.write_prompt(&format!(
-                    "Warning: could not verify door liveness on registry ({}); showing locally stored door key.\n",
-                    sanitize_cli_display(&error.to_string()),
-                ))?;
-                found = Some(door);
-                break;
-            }
-        }
-    }
-
-    let Some(opened) = found else {
-        let open_cmd = if is_local_pen_owner(&store, &owner, rec.group_id) {
+    let open_cmd = || {
+        if is_local_pen_owner(&store, &owner, rec.group_id) {
             format!("hogman open --pen {}", rec.pen_slug)
         } else {
             format!("hogman open --own-device --pen {}", rec.pen_slug)
-        };
-        if saw_missing_secret {
-            bail!(
-                "pen '{}' has an open door index entry, but its local door key secret is unavailable on this device; run `hogman open --close --pen {}` and open a new door",
-                rec.pen_slug,
-                rec.pen_slug,
-            );
         }
-        if cleaned_remote_closed {
-            bail!(
-                "no open door for pen '{}' (previous door was already closed or expired); run `{open_cmd}` to open one",
-                rec.pen_slug,
-            );
+    };
+    let opened = match lookup {
+        LivePenDoorLookup::Live(reconstructed) => reconstructed,
+        LivePenDoorLookup::LiveUnverified { door, error } => {
+            io.write_prompt(&format!(
+                "Warning: could not verify door liveness on registry ({}); showing locally stored door key.\n",
+                sanitize_cli_display(&error.to_string()),
+            ))?;
+            door
         }
-        bail!(
-            "no open door for pen '{}'; run `{open_cmd}` to open one",
-            rec.pen_slug,
-        );
+        LivePenDoorLookup::MissingLocalSecret => bail!(
+            "pen '{}' has an open door index entry, but its local door key secret is unavailable on this device; run `hogman open --close --pen {}` and open a new door",
+            rec.pen_slug, rec.pen_slug,
+        ),
+        LivePenDoorLookup::CleanedRemoteClosed => bail!(
+            "no open door for pen '{}' (previous door was already closed or expired); run `{}` to open one",
+            rec.pen_slug, open_cmd(),
+        ),
+        LivePenDoorLookup::None => bail!(
+            "no open door for pen '{}'; run `{}` to open one",
+            rec.pen_slug, open_cmd(),
+        ),
     };
 
     let rem_label = format_duration_brief(opened.expires_at_unix.saturating_sub(unix_now_secs()));
-    emit_opened_door_output(
-        &opened,
-        &rem_label,
-        true,
-        is_local_pen_owner(&store, &owner, opened.group_id),
-        json,
-        io,
-    )?;
+    emit_opened_door_output(&opened, &rem_label, true, is_local_pen_owner(&store, &owner, opened.group_id), json, io)?;
     Ok(opened)
 }
 
@@ -2122,36 +1100,9 @@ pub(super) async fn run_pobox_close_with_password_file<IO: ApprovePromptIo>(
         };
         vec![(group_id, door_id)]
     } else {
-        struct OpenPenDoors {
-            group_id: hogman_dag::GroupId,
-            doors: Vec<([u8; POBOX_ID_LEN], i64)>,
-        }
-        let mut open_by_pen: BTreeMap<String, OpenPenDoors> = BTreeMap::new();
-        for entry in list_door_index(&store)? {
-            if entry.expires_at_unix <= now_unix {
-                continue;
-            }
-            let (Ok(door_id), Ok(gid)) = (
-                parse_door_id_hex(&entry.door_id_hex),
-                hogman_dag::GroupId::from_hex(&entry.group_id_hex),
-            ) else {
-                continue;
-            };
-            let slug = store
-                .get_pen(&gid)
-                .map(|r| r.pen_slug.clone())
-                .unwrap_or_else(|| entry.group_id_hex.clone());
-            open_by_pen
-                .entry(slug)
-                .or_insert_with(|| OpenPenDoors {
-                    group_id: gid,
-                    doors: Vec::new(),
-                })
-                .doors
-                .push((door_id, entry.expires_at_unix));
-        }
+        let mut open_by_pen = list_open_doors_grouped_by_pen(&store, now_unix)?;
 
-        let flatten = |entries: Vec<OpenPenDoors>| -> Vec<(hogman_dag::GroupId, [u8; POBOX_ID_LEN])> {
+        let flatten = |entries: Vec<OpenPenDoorsGroup>| -> Vec<(hogman_dag::GroupId, [u8; POBOX_ID_LEN])> {
             entries
                 .into_iter()
                 .flat_map(|e| e.doors.into_iter().map(move |(id, _)| (e.group_id, id)))
@@ -2169,7 +1120,7 @@ pub(super) async fn run_pobox_close_with_password_file<IO: ApprovePromptIo>(
         } else if all || open_by_pen.len() == 1 {
             flatten(open_by_pen.into_values().collect())
         } else {
-            let ordered: Vec<(String, OpenPenDoors)> = open_by_pen.into_iter().collect();
+            let ordered: Vec<(String, OpenPenDoorsGroup)> = open_by_pen.into_iter().collect();
             if json || !io.is_interactive() {
                 let slugs: Vec<String> = ordered
                     .iter()
@@ -2217,69 +1168,39 @@ pub(super) async fn run_pobox_close_with_password_file<IO: ApprovePromptIo>(
         }
     };
 
-    // Pre-unlock any password-sealed owner vaults needed BEFORE starting the stderr spinner.
     for (gid, door_id) in &targets {
         if door_close_may_need_owner_key(&hot, *gid, door_id) {
-            super::owner_unlock::reconcile_and_unlock_pen_record(
-                &mut store,
-                &owner,
-                *gid,
-                false,
-                &pw_source,
-            )?;
+            super::owner_unlock::reconcile_and_unlock_pen_record(&mut store, &owner, *gid, false, &pw_source)?;
         }
     }
 
     let spin_enabled = !json && io.is_stderr_tty();
-    let mut results: Vec<serde_json::Value> = Vec::with_capacity(targets.len());
+    let mut results = Vec::with_capacity(targets.len());
     let mut any_closed = false;
     for (gid, door_id) in targets {
         let spin_label = if door_id_hex.is_some() {
             "Closing door...".to_owned()
         } else {
-            store
-                .get_pen(&gid)
-                .map(|r| format!("Closing door for '{}'...", r.pen_slug))
-                .unwrap_or_else(|| "Closing door...".to_owned())
+            store.get_pen(&gid).map_or_else(|| "Closing door...".to_owned(), |r| format!("Closing door for '{}'...", r.pen_slug))
         };
         let (pen_slug, closed) = run_with_stderr_spinner(
-            spin_enabled,
-            &spin_label,
-            close_single_door_for_pen(
-                state_dir,
-                allow_insecure_http,
-                &mut store,
-                &hot,
-                &owner,
-                gid,
-                &door_id,
-            ),
-        )
-        .await?;
+            spin_enabled, &spin_label,
+            close_single_door_for_pen(state_dir, allow_insecure_http, &mut store, &hot, &owner, gid, &door_id),
+        ).await?;
         any_closed |= closed;
         if json {
-            results.push(serde_json::json!({
-                "pen": pen_slug,
-                "door_id": hex::encode(door_id),
-                "closed": closed,
-            }));
+            results.push(serde_json::json!({ "pen": pen_slug, "door_id": hex::encode(door_id), "closed": closed }));
         } else {
             emit_close_prose(&pen_slug, closed, io)?;
         }
     }
-
     if json {
-        if results.len() == 1 {
-            io.write_output(&format!("{}\n", serde_json::to_string_pretty(&results[0])?))?;
+        let out = if results.len() == 1 {
+            serde_json::to_string_pretty(&results[0])?
         } else {
-            io.write_output(&format!(
-                "{}\n",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "closed": any_closed,
-                    "doors": results,
-                }))?
-            ))?;
-        }
+            serde_json::to_string_pretty(&serde_json::json!({ "closed": any_closed, "doors": results }))?
+        };
+        io.write_output(&format!("{out}\n"))?;
     }
     Ok(any_closed)
 }
@@ -2538,21 +1459,6 @@ enum StepAction {
     Eof,
 }
 
-fn eval_prompt_step<IO: ApprovePromptIo>(
-    io: &mut IO,
-    outcome: PromptOutcome,
-    mismatch_msg: &str,
-) -> io::Result<StepAction> {
-    match outcome {
-        PromptOutcome::Matched(_) => Ok(StepAction::Proceed),
-        PromptOutcome::Mismatch => {
-            io.write_prompt(mismatch_msg)?;
-            Ok(StepAction::Skip)
-        }
-        PromptOutcome::Eof => Ok(StepAction::Eof),
-    }
-}
-
 fn warn_single_use_close_failed<IO: ApprovePromptIo>(
     io: &mut IO,
     verb: &str,
@@ -2566,399 +1472,168 @@ fn warn_single_use_close_failed<IO: ApprovePromptIo>(
     ))
 }
 
-async fn sync_and_hydrate(
-    store: &mut ClientStore,
-    hot: &dyn HotKeychainStore,
-    client: &RegistryClient,
-    sk: &hogman_dag::Ed25519SecretKey,
-    group_id: &hogman_dag::GroupId,
-) -> anyhow::Result<(hogman_dag::AuthorityState, crate::ops::HydratedDirectory)> {
-    let (state, _) = sync_authority_state_from_registry(store, client, sk, group_id).await?;
-    let hydrated = load_or_hydrate_directory(store, hot, &state, Some(client), sk).await?;
-    Ok((state, hydrated))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitEmitStyle {
+    ForegroundAutoApprove,
+    ForegroundVerify,
+    ForegroundOwnDevice,
+    Inbox { json: bool },
+}
+
+fn emit_committed_drop_output<IO: ApprovePromptIo>(
+    io: &mut IO, outcome: &ScannedDropCommitOutcome, door_id: &[u8; POBOX_ID_LEN],
+    pen_slug: &str, style: CommitEmitStyle,
+) -> anyhow::Result<(usize, bool, bool)> {
+    let json = matches!(style, CommitEmitStyle::Inbox { json: true });
+    let warn_close = matches!(style, CommitEmitStyle::Inbox { .. });
+    match outcome {
+        ScannedDropCommitOutcome::ForwardedToOwner(out) => {
+            if json {
+                io.write_output(&format!("{}\n", serde_json::to_string_pretty(&serde_json::json!({
+                    "action": "forwarded_to_owner", "group_id": out.group_id.to_hex(),
+                    "pen_slug": pen_slug, "msg_id": hex::encode(out.msg_id),
+                    "device_pubkey": out.device_pubkey.to_hex(), "device_name": out.device_name,
+                    "door_closed": out.door_closed,
+                }))?))?;
+            } else {
+                let (dev, slug) = (crate::tui::sanitize_single_line(&out.device_name), crate::tui::sanitize_single_line(pen_slug));
+                io.write_output(&format!(
+                    "Forwarded device-add request for '{dev}' to the pen owner for approval in pen '{slug}'.\nThe pen owner can approve it with: hogman inbox approve --pen {slug}\n",
+                ))?;
+            }
+            if warn_close && !out.door_closed {
+                warn_single_use_close_failed(io, "forwarded device-add request", door_id, pen_slug)?;
+            }
+            Ok((1, out.door_closed, true))
+        }
+        ScannedDropCommitOutcome::ApprovedOwnerOwnDevice(approved) => {
+            if json {
+                io.write_output(&format!("{}\n", serde_json::to_string_pretty(approved)?))?;
+            } else {
+                let (h, d, p) = (
+                    crate::tui::sanitize_single_line(&approved.handle),
+                    crate::tui::sanitize_single_line(&approved.device_name),
+                    crate::tui::sanitize_single_line(&approved.pen_slug),
+                );
+                if style == CommitEmitStyle::ForegroundOwnDevice {
+                    io.write_output(&format!("Approved '{h}' ({d}) for pen '{p}'.\n"))?;
+                } else {
+                    let mode = if approved.is_host { "desktop hosting enabled" } else { "client-only" };
+                    io.write_output(&format!("Approved '{h}' ({d}) for pen '{p}' ({mode}).\n"))?;
+                }
+            }
+            if warn_close && !approved.door_closed {
+                warn_single_use_close_failed(io, "approved device", door_id, pen_slug)?;
+            }
+            Ok((1, approved.door_closed, true))
+        }
+        ScannedDropCommitOutcome::ApprovedJoin { approved, close_door_after } => {
+            if json {
+                io.write_output(&format!("{}\n", serde_json::to_string_pretty(approved)?))?;
+            } else if style == CommitEmitStyle::ForegroundAutoApprove {
+                io.write_output(&format_auto_approve_joined_line(&approved.handle, &approved.device_name))?;
+            } else {
+                io.write_output(&format!(
+                    "Approved '{}' ({}) for pen '{}'.\n",
+                    crate::tui::sanitize_single_line(&approved.handle),
+                    crate::tui::sanitize_single_line(&approved.device_name),
+                    crate::tui::sanitize_single_line(&approved.pen_slug),
+                ))?;
+            }
+            if warn_close && !approved.door_closed && *close_door_after {
+                warn_single_use_close_failed(io, "approved device", door_id, pen_slug)?;
+            }
+            Ok((1, approved.door_closed, true))
+        }
+        ScannedDropCommitOutcome::BackfilledDirectory { handle, device_name } => {
+            if !json {
+                io.write_output(&format!(
+                    "Backfilled directory entry for '{}' ({}).\n",
+                    crate::tui::sanitize_single_line(handle), crate::tui::sanitize_single_line(device_name),
+                ))?;
+            }
+            Ok((0, false, true))
+        }
+        ScannedDropCommitOutcome::DirectoryAlreadyUpToDate => Ok((0, false, false)),
+    }
 }
 
 fn write_prompt_sep<IO: ApprovePromptIo>(io: &mut IO, shown_any: &mut bool) -> io::Result<()> {
-    if *shown_any {
-        io.write_prompt("\n")?;
-    }
+    if *shown_any { io.write_prompt("\n")?; }
     *shown_any = true;
     Ok(())
 }
 
-/// Non-owner member `hogman inbox approve` path: inspects open `AddOwnDevice` door drops via shared
-/// `classify_door_drop`, confirms the 6-digit SAS code (either interactively or via `--code`),
-/// rejects `wants_host == true`, acknowledges invalid/stale/declined drops so the 1/1 slot never
-/// wedges, and forwards verified requests to the pen owner's `pobox/owner` lane. Never touches
-/// `sk_owner` or any `HGO1` owner vault.
-#[allow(clippy::too_many_arguments)]
-async fn run_pobox_member_approve_drops<IO: ApprovePromptIo>(
-    store: &mut ClientStore,
-    hot: &dyn HotKeychainStore,
-    rec: &crate::state::PenClientRecord,
-    client: &RegistryClient,
-    json: bool,
-    door_id_hex: Option<&str>,
-    code: Option<&str>,
-    io: &mut IO,
-) -> anyhow::Result<usize> {
-    let master_seed = load_or_init_master_seed(hot)?;
-    let sk_member = derive_pen_transport_key(&master_seed, &rec.group_id);
-    let door_ids = target_door_ids_for_pen(store, rec.group_id, door_id_hex)?;
-
-    if let Some(target_code) = code {
-        let mut matched: Vec<([u8; POBOX_ID_LEN], VerifiedPoboxDrop)> = Vec::new();
-        for door_id in door_ids {
-            let batch = fetch_and_verify_door_drops(hot, client, &sk_member, &door_id).await?;
-            let mut bad_drop_ids: Vec<[u8; 32]> = if batch.door_kind == DoorKind::AddOwnDevice {
-                batch.invalid_drop_ids.clone()
-            } else {
-                Vec::new()
-            };
-            let synced = if batch.door_kind == DoorKind::AddOwnDevice && !batch.drops.is_empty() {
-                let (st, _) =
-                    sync_authority_state_from_registry(store, client, &sk_member, &rec.group_id)
-                        .await?;
-                let hydrated =
-                    load_or_hydrate_directory(store, hot, &st, Some(client), &sk_member)
-                        .await
-                        .ok();
-                let handle = hydrated.as_ref().and_then(|h| {
-                    h.snapshot
-                        .members
-                        .get(&rec.device_pubkey)
-                        .and_then(|m| normalize_member_handle(&m.handle).ok())
-                });
-                Some((st, hydrated, handle))
-            } else {
-                None
-            };
-            let empty_dir = hogman_dag::DirectorySnapshot::default();
-            let now_unix = unix_now_secs();
-            for drop in batch.drops {
-                if drop.door_kind != DoorKind::AddOwnDevice {
-                    continue;
-                }
-                let Some((ref st, ref hydrated, ref member_handle)) = synced else {
-                    continue;
-                };
-                let dir_ref = hydrated.as_ref().map_or(&empty_dir, |h| &h.snapshot);
-                match classify_door_drop(
-                    &drop,
-                    rec,
-                    st,
-                    dir_ref,
-                    false,
-                    false,
-                    member_handle.as_deref(),
-                    None,
-                    Some(sk_member.public_key()),
-                    now_unix,
-                ) {
-                    DropClassification::RejectAddOwnWantsHost
-                    | DropClassification::AlreadyRevoked
-                    | DropClassification::AlreadyActiveInDirectory => {
-                        bad_drop_ids.push(drop.drop_id);
-                    }
-                    DropClassification::AddOwnPending { .. }
-                        if verify_typed_sas(&drop.sas, target_code) =>
-                    {
-                        matched.push((door_id, drop));
-                    }
-                    _ => {}
-                }
-            }
-            if !bad_drop_ids.is_empty() {
-                let _ = ack_pobox_door_drops(
-                    client,
-                    &sk_member,
-                    &rec.group_id,
-                    &door_id,
-                    &bad_drop_ids,
-                )
-                .await;
-            }
-        }
-        if matched.is_empty() {
-            bail!("no pending own-device request matched the provided verification code");
-        }
-        if matched.len() > 1 {
-            if door_id_hex.is_none() {
-                bail!(
-                    "ambiguous verification code matched {} pending own-device requests; pass --door-id <32-hex> to disambiguate",
-                    matched.len()
-                );
-            }
-            bail!(
-                "ambiguous verification code matched {} pending own-device requests on the specified door",
-                matched.len()
-            );
-        }
-        let (door_id, drop) = matched.remove(0);
-        let out =
-            forward_device_add_to_owner(store, hot, client, &sk_member, &drop, true).await?;
-        if json {
-            io.write_output(&format!(
-                "{}\n",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "action": "forwarded_to_owner",
-                    "group_id": out.group_id.to_hex(),
-                    "pen_slug": rec.pen_slug,
-                    "msg_id": hex::encode(out.msg_id),
-                    "device_pubkey": out.device_pubkey.to_hex(),
-                    "device_name": out.device_name,
-                    "door_closed": out.door_closed,
-                }))?
-            ))?;
-        } else {
-            let safe_dev = crate::tui::sanitize_single_line(&out.device_name);
-            let safe_slug = crate::tui::sanitize_single_line(&rec.pen_slug);
-            io.write_output(&format!(
-                "Forwarded device-add request for '{safe_dev}' to the pen owner for approval in pen '{safe_slug}'.\nThe pen owner can approve it with: hogman inbox approve --pen {safe_slug}\n",
-            ))?;
-        }
-        if !out.door_closed {
-            warn_single_use_close_failed(
-                io,
-                "forwarded device-add request",
-                &door_id,
-                &rec.pen_slug,
-            )?;
-        }
-        return Ok(1);
-    }
-
-    let mut forwarded = 0usize;
-    let mut shown_any_prompt = false;
-    let mut has_open_door = false;
-    for door_id in door_ids {
-        let batch = fetch_and_verify_door_drops(hot, client, &sk_member, &door_id).await?;
-        let mut bad_drop_ids: Vec<[u8; 32]> = if batch.door_kind == DoorKind::AddOwnDevice {
-            batch.invalid_drop_ids.clone()
-        } else {
-            Vec::new()
-        };
-        let synced = if batch.door_kind == DoorKind::AddOwnDevice && !batch.drops.is_empty() {
-            let (st, _) =
-                sync_authority_state_from_registry(store, client, &sk_member, &rec.group_id)
-                    .await?;
-            let hydrated =
-                load_or_hydrate_directory(store, hot, &st, Some(client), &sk_member)
-                    .await
-                    .ok();
-            let handle = hydrated.as_ref().and_then(|h| {
-                h.snapshot
-                    .members
-                    .get(&rec.device_pubkey)
-                    .and_then(|m| normalize_member_handle(&m.handle).ok())
-            });
-            Some((st, hydrated, handle))
-        } else {
-            None
-        };
-        let empty_dir = hogman_dag::DirectorySnapshot::default();
-        let (mut door_forwarded, mut door_closed, mut hit_eof) = (false, false, false);
-        let now_unix = unix_now_secs();
-        for drop in &batch.drops {
-            if drop.door_kind != DoorKind::AddOwnDevice {
-                continue;
-            }
-            let Some((ref st, ref hydrated, ref member_handle)) = synced else {
-                continue;
-            };
-            let dir_ref = hydrated.as_ref().map_or(&empty_dir, |h| &h.snapshot);
-            match classify_door_drop(
-                drop,
-                rec,
-                st,
-                dir_ref,
-                false,
-                false,
-                member_handle.as_deref(),
-                None,
-                Some(sk_member.public_key()),
-                now_unix,
-            ) {
-                DropClassification::RejectAddOwnWantsHost => {
-                    bad_drop_ids.push(drop.drop_id);
-                    io.write_prompt(&format!(
-                        "Rejected AddOwnDevice drop for '{}': server/host role is forbidden.\n",
-                        crate::tui::sanitize_single_line(&drop.knock.device_name),
-                    ))?;
-                    continue;
-                }
-                DropClassification::AlreadyRevoked => {
-                    bad_drop_ids.push(drop.drop_id);
-                    io.write_prompt(&format!(
-                        "Skipping previously revoked device {} ({}).\n",
-                        crate::tui::sanitize_single_line(&drop.knock.device_name),
-                        drop.fingerprint,
-                    ))?;
-                    continue;
-                }
-                DropClassification::AlreadyActiveInDirectory => {
-                    bad_drop_ids.push(drop.drop_id);
-                    io.write_prompt(&format!(
-                        "Skipping already-active device {} ({}).\n",
-                        crate::tui::sanitize_single_line(&drop.knock.device_name),
-                        drop.fingerprint,
-                    ))?;
-                    continue;
-                }
-                DropClassification::AddOwnPending { .. } => {}
-                _ => continue,
-            }
-            write_prompt_sep(io, &mut shown_any_prompt)?;
-            io.write_prompt(&format_drop_summary_with_color(
-                drop,
-                member_handle.as_deref(),
-                Some("own-device (forwarded to pen owner)"),
-                io.use_stderr_color(),
-            ))?;
-            match prompt_sas_decision(io, &drop.sas, POBOX_FORWARD_TYPED_SAS_PROMPT)? {
-                SasDecision::Approve => {}
-                SasDecision::Decline => {
-                    bad_drop_ids.push(drop.drop_id);
-                    io.write_prompt("Declined own-device request.\n")?;
-                    continue;
-                }
-                SasDecision::Skip => {
-                    io.write_prompt("Skipped own-device request.\n")?;
-                    continue;
-                }
-                SasDecision::Mismatch => {
-                    io.write_prompt("Verification code mismatch; skipping own-device request.\n")?;
-                    continue;
-                }
-                SasDecision::Eof => {
-                    hit_eof = true;
-                    break;
-                }
-            }
-            let out =
-                forward_device_add_to_owner(store, hot, client, &sk_member, drop, true).await?;
-            forwarded += 1;
-            door_forwarded = true;
-            door_closed = out.door_closed;
-            if json {
-                io.write_output(&format!(
-                    "{}\n",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "action": "forwarded_to_owner",
-                        "group_id": out.group_id.to_hex(),
-                        "pen_slug": rec.pen_slug,
-                        "msg_id": hex::encode(out.msg_id),
-                        "device_pubkey": out.device_pubkey.to_hex(),
-                        "device_name": out.device_name,
-                        "door_closed": out.door_closed,
-                    }))?
-                ))?;
-            } else {
-                let safe_dev = crate::tui::sanitize_single_line(&out.device_name);
-                let safe_slug = crate::tui::sanitize_single_line(&rec.pen_slug);
-                io.write_output(&format!(
-                    "Forwarded device-add request for '{safe_dev}' to the pen owner for approval in pen '{safe_slug}'.\nThe pen owner can approve it with: hogman inbox approve --pen {safe_slug}\n",
-                ))?;
-            }
-            if !out.door_closed {
-                warn_single_use_close_failed(
-                    io,
-                    "forwarded device-add request",
-                    &door_id,
-                    &rec.pen_slug,
-                )?;
-            }
-            break;
-        }
-        if batch.door_kind == DoorKind::AddOwnDevice && !door_closed {
-            has_open_door = true;
-        }
-        if !door_forwarded
-            && !bad_drop_ids.is_empty()
-            && let Err(err) =
-                ack_pobox_door_drops(client, &sk_member, &rec.group_id, &door_id, &bad_drop_ids)
-                    .await
-        {
-            let short_door = &hex::encode(door_id)[..8];
-            io.write_prompt(&format!(
-                "Warning: failed acknowledging invalid/rejected drops on door {short_door}: {err}\n",
-            ))?;
-        }
-        if hit_eof {
-            return Err(approve_pending_eof_error(
-                io.is_interactive(),
-                "own-device request(s)",
-            ));
-        }
-    }
-
-    if !json && !shown_any_prompt && forwarded == 0 {
-        let safe_slug = crate::tui::sanitize_single_line(&rec.pen_slug);
-        let hint = if has_open_door {
-            "Run 'hogman open --show' to view your active door key.".to_owned()
-        } else {
-            format!("Run 'hogman open --own-device --pen {safe_slug}' to open an own-device door.")
-        };
-        io.write_output(&format!(
-            "No pending own-device requests for pen '{safe_slug}'.\n{hint}\n"
-        ))?;
-    }
-
-    Ok(forwarded)
-}
-
 fn approve_pending_eof_error(is_interactive: bool, item_kind: &str) -> anyhow::Error {
     if is_interactive {
-        anyhow::anyhow!(
-            "canceled (EOF) while pending {item_kind} await confirmation; re-run `hogman inbox approve` to continue"
-        )
+        anyhow::anyhow!("canceled (EOF) while pending {item_kind} await confirmation; re-run `hogman inbox approve` to continue")
     } else {
-        anyhow::anyhow!(
-            "stdin reached EOF while pending {item_kind} require confirmation (non-interactive terminal); run `hogman inbox approve` in an interactive terminal or pass `--code <NNNNNN>`"
-        )
+        anyhow::anyhow!("stdin reached EOF while pending {item_kind} require confirmation (non-interactive terminal); run `hogman inbox approve` in an interactive terminal or pass `--code <NNNNNN>`")
     }
 }
 
-/// Runs `hogman inbox approve`:
-/// - On a pen owner device: approves open `JoinPen` door drops, owner-opened `AddOwnDevice` door
-///   drops directly in one step, and pending owner-lane `DeviceAddRequest`s.
-/// - On a non-owner member device: verifies the 6-digit SAS on open `AddOwnDevice` door drops and
-///   forwards the signed request to the pen owner's `hogman inbox approve` queue (never touching `HGO1`).
+fn prompt_post_code_confirmations<IO: ApprovePromptIo>(
+    io: &mut IO, matched: &MatchedCodeDrop, pen_slug: &str, interactive_tty: bool,
+) -> anyhow::Result<CommitDropOptions> {
+    let (is_backfill, normalized_handle, is_owner_collision, retired) = match &matched.classification {
+        DropClassification::AddOwnBackfill { .. } | DropClassification::AddOwnPending { .. } => {
+            return Ok(CommitDropOptions::default());
+        }
+        DropClassification::JoinBackfill { normalized_handle, is_owner_handle_collision, retired } => {
+            (true, normalized_handle, *is_owner_handle_collision, retired)
+        }
+        DropClassification::JoinPending { normalized_handle, is_owner_handle_collision, retired } => {
+            if let Some(block_err) = retired.cli_block_error(normalized_handle, pen_slug) {
+                bail!("{block_err}");
+            }
+            (false, normalized_handle, *is_owner_handle_collision, retired)
+        }
+        _ => unreachable!("matched only actionable variants"),
+    };
+
+    let sh = crate::tui::sanitize_single_line(normalized_handle);
+    if is_owner_collision && !interactive_tty {
+        let verb = if is_backfill { "backfilling" } else { "approving" };
+        bail!("{verb} '{sh}' under the owner handle requires explicit OWNER-HANDLE confirmation in an interactive TTY (cannot be approved non-interactively with --code)");
+    }
+    if let RetiredHandleInspection::ActiveRestore { member_id_hex } = retired && !interactive_tty {
+        bail!("restoring retired handle '@{sh}' (member_id {member_id_hex}) requires explicit interactive confirmation in a TTY (cannot be approved non-interactively with --code)");
+    }
+
+    let do_owner = |io: &mut IO| -> anyhow::Result<bool> {
+        if !is_owner_collision { return Ok(false); }
+        prompt_owner_handle_confirm(io, normalized_handle, &matched.drop.knock.device_name, is_backfill, true, !is_backfill, !is_backfill)?;
+        Ok(true)
+    };
+    let do_restore = |io: &mut IO| -> anyhow::Result<Option<String>> {
+        let RetiredHandleInspection::ActiveRestore { member_id_hex } = retired else { return Ok(None); };
+        prompt_restore_handle_confirm(io, normalized_handle, member_id_hex, is_backfill, true, false, false, true)?;
+        Ok(Some(normalized_handle.clone()))
+    };
+    let (confirm_owner_handle, confirmed_restore_handle) = if is_backfill {
+        let o = do_owner(io)?;
+        (o, do_restore(io)?)
+    } else {
+        let r = do_restore(io)?;
+        (do_owner(io)?, r)
+    };
+    Ok(CommitDropOptions { confirm_owner_handle, confirmed_restore_handle, ..Default::default() })
+}
+
+/// Runs `hogman inbox approve` (owner: `JoinPen`, owner `AddOwnDevice`, owner-lane requests;
+/// member: verify SAS on `AddOwnDevice` and forward to pen owner without touching `HGO1`).
 pub async fn run_pobox_approve<IO: ApprovePromptIo>(
-    state_dir: &Path,
-    allow_insecure_http: bool,
-    json: bool,
-    pen: Option<&str>,
-    door_id_hex: Option<&str>,
-    io: &mut IO,
+    state_dir: &Path, allow_insecure_http: bool, json: bool, pen: Option<&str>,
+    door_id_hex: Option<&str>, io: &mut IO,
 ) -> anyhow::Result<usize> {
-    run_pobox_approve_with_password_file(
-        state_dir,
-        allow_insecure_http,
-        json,
-        pen,
-        door_id_hex,
-        None,
-        None,
-        io,
-    )
-    .await
+    run_pobox_approve_with_password_file(state_dir, allow_insecure_http, json, pen, door_id_hex, None, None, io).await
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
-    state_dir: &Path,
-    allow_insecure_http: bool,
-    json: bool,
-    pen: Option<&str>,
-    door_id_hex: Option<&str>,
-    code: Option<&str>,
-    password_file: Option<&Path>,
-    io: &mut IO,
+    state_dir: &Path, allow_insecure_http: bool, json: bool, pen: Option<&str>,
+    door_id_hex: Option<&str>, code: Option<&str>, password_file: Option<&Path>, io: &mut IO,
 ) -> anyhow::Result<usize> {
-    // Hard fail-closed red-team gate (`D-133` / `RUN-040`):
-    // - `--code <NNNNNN>` must strictly match 6 ASCII digits upfront (`123456` or `123-456`).
-    // - Without `--code`, BOTH stdin and stdout must be live TTYs (`io.is_foreground_tty()`).
     let validated_code = match code {
         Some(raw) => Some(validate_approve_code_format(raw)?),
         None => {
@@ -2971,1100 +1646,219 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
 
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
     let hot = open_hot_keychain(state_dir)?;
-    let owner =
-        open_owner_vault_with_cache(state_dir, std::sync::Arc::new(OwnerUnlockCache::new()))?;
+    let owner = open_owner_vault_with_cache(state_dir, std::sync::Arc::new(OwnerUnlockCache::new()))?;
     let _ = sweep_expired_doors(&store, &hot)?;
     let config = load_config(state_dir, allow_insecure_http)?;
-    let resolved = resolve_effective_pen_or_pick_with_io(
-        &store,
-        &config,
-        pen,
-        true,
-        json,
-        password_file,
-        io,
-    )?;
+    let resolved = resolve_effective_pen_or_pick_with_io(&store, &config, pen, true, json, password_file, io)?;
     let rec = resolve_pen(&store, &resolved.pen)?.clone();
-    let owner_info = owner.inspect_owner_state(rec.group_id)?;
-    owner_info.verify_custody_consistency(&rec.pen_slug, rec.owner_vault_sealed)?;
-    let client =
-        RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
-
-    // Non-owner member device: inspect open `AddOwnDevice` doors, verify 6-digit SAS, and
-    // forward to the pen owner's `hogman inbox approve` queue without ever touching `HGO1`.
-    // Boxed so `run_pobox_approve_with_password_file`'s async state machine does not merge both
-    // owner and member frames onto the stack (important on Windows' 1 MiB default thread stack).
-    if !has_local_active_or_pending_owner_key(&store, &owner, rec.group_id) {
-        return Box::pin(run_pobox_member_approve_drops(
-            &mut store,
-            &hot,
-            &rec,
-            &client,
-            json,
-            door_id_hex,
-            validated_code.as_deref(),
-            io,
-        ))
-        .await;
-    }
+    owner.inspect_owner_state(rec.group_id)?.verify_custody_consistency(&rec.pen_slug, rec.owner_vault_sealed)?;
+    let client = RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
+    let role = if has_local_active_or_pending_owner_key(&store, &owner, rec.group_id) {
+        CodeScanRole::Owner
+    } else {
+        CodeScanRole::Member
+    };
 
     let pw_source = super::owner_unlock::PasswordSource::InteractiveOrFile {
-        password_file,
-        interactive: io.is_interactive() && !json,
+        password_file, interactive: io.is_interactive() && !json,
     };
     let mut cached_sk_owner: Option<hogman_dag::Ed25519SecretKey> = None;
-    // Promote any crash-recovery staged pending owner key up front. Active owners with a locked
-    // `HGO1` vault skip upfront unlock so `AddOwnDevice` doors authenticate `GET /drops`, `ack`,
-    // and SAS via `sk_transport` and unlock `sk_owner` lazily only at commit time.
-    if !is_local_pen_owner(&store, &owner, rec.group_id) {
-        let _ = ensure_cached_owner_sk(
-            &mut cached_sk_owner,
-            &mut store,
-            &owner,
-            rec.group_id,
-            &rec.pen_slug,
-            &pw_source,
-        )?;
+    if role == CodeScanRole::Owner && !is_local_pen_owner(&store, &owner, rec.group_id) {
+        let _ = ensure_cached_owner_sk(&mut cached_sk_owner, &mut store, &owner, rec.group_id, &rec.pen_slug, &pw_source)?;
     }
 
-    // Explicit `--code <NNNNNN>` single-target path: scans all target doors, matches strictly via
-    // constant-time `verify_typed_sas`, fails closed on 0 or >1 matches, and NEVER bypasses
-    // `OWNER-HANDLE` or retired-handle `RESTORE` confirmations non-interactively!
+    let door_ids = target_door_ids_for_pen(&store, rec.group_id, door_id_hex)?;
+    let emit_style = CommitEmitStyle::Inbox { json };
+
     if let Some(ref target_code) = validated_code {
-        struct MatchedOwnerDrop {
-            door_id: [u8; POBOX_ID_LEN],
-            close_door_after: bool,
-            sk_opener: hogman_dag::Ed25519SecretKey,
-            drop: VerifiedPoboxDrop,
-            classification: DropClassification,
-        }
+        let matched = scan_doors_for_code_match(
+            &mut store, &hot, &owner, &client, &rec, role, &door_ids, door_id_hex.is_some(), target_code,
+            |s, o| { let _ = ensure_cached_owner_sk(&mut cached_sk_owner, s, o, rec.group_id, &rec.pen_slug, &pw_source)?; Ok(()) },
+        ).await?;
+        let commit_opts = if role == CodeScanRole::Owner {
+            prompt_post_code_confirmations(io, &matched, &rec.pen_slug, io.is_foreground_tty() && !json)?
+        } else {
+            CommitDropOptions::default()
+        };
+        let sas_proof = if matches!(matched.classification, DropClassification::JoinBackfill { .. }) {
+            CommitSasProof::JoinBackfillOnly
+        } else {
+            CommitSasProof::TypedCode(target_code.clone())
+        };
+        let outcome = commit_scanned_drop(
+            &mut store, &hot, &owner, &client, &rec, role, &matched, sas_proof, commit_opts,
+            |s, o| Ok(ensure_cached_owner_sk(&mut cached_sk_owner, s, o, rec.group_id, &rec.pen_slug, &pw_source)?.clone()),
+        ).await?;
+        return Ok(emit_committed_drop_output(io, &outcome, &matched.door_id, &rec.pen_slug, emit_style)?.0);
+    }
 
-        let door_ids = target_door_ids_for_pen(&store, rec.group_id, door_id_hex)?;
-        let mut matched: Vec<MatchedOwnerDrop> = Vec::new();
-        for door_id in door_ids {
-            if door_close_may_need_owner_key(&hot, rec.group_id, &door_id) {
-                let _ = ensure_cached_owner_sk(
-                    &mut cached_sk_owner,
-                    &mut store,
-                    &owner,
-                    rec.group_id,
-                    &rec.pen_slug,
-                    &pw_source,
-                )?;
-            }
-            let sk_opener = resolve_door_opener_key(&hot, &owner, rec.group_id, &door_id)?;
-            let batch = fetch_and_verify_door_drops(&hot, &client, &sk_opener, &door_id).await?;
-            let (state, mut hydrated) =
-                sync_and_hydrate(&mut store, &hot, &client, &sk_opener, &rec.group_id).await?;
-            if batch.door_kind == DoorKind::JoinPen {
-                reconcile_retired_handles_with_state(
-                    &state,
-                    &mut hydrated.snapshot,
-                    unix_now_secs(),
-                );
-            }
-            let owner_handle = hydrated
-                .snapshot
-                .members
-                .get(&rec.device_pubkey)
-                .and_then(|m| normalize_member_handle(&m.handle).ok());
-            let close_door_after = batch.max_drops == 1;
-            let mut stale_or_invalid_drop_ids: Vec<[u8; 32]> =
-                if matches!(batch.door_kind, DoorKind::JoinPen | DoorKind::AddOwnDevice) {
-                    batch.invalid_drop_ids.clone()
-                } else {
-                    Vec::new()
-                };
-            for drop in batch.drops {
-                let now_unix = unix_now_secs();
-                let current_rec = store
-                    .get_pen(&rec.group_id)
-                    .cloned()
-                    .unwrap_or_else(|| rec.clone());
-                let class = classify_door_drop(
-                    &drop,
-                    &current_rec,
-                    &state,
-                    &hydrated.snapshot,
-                    true,
-                    true,
-                    owner_handle.as_deref(),
-                    owner_handle.as_deref(),
-                    None,
-                    now_unix,
-                );
-                match class {
-                    DropClassification::Ignore => {}
-                    DropClassification::RejectAddOwnWantsHost
-                    | DropClassification::AlreadyRevoked
-                    | DropClassification::AlreadyActiveInDirectory
-                    | DropClassification::RejectInvalidHandle(_) => {
-                        stale_or_invalid_drop_ids.push(drop.drop_id);
-                    }
-                    DropClassification::AddOwnBackfill { .. }
-                    | DropClassification::AddOwnPending { .. }
-                    | DropClassification::JoinBackfill { .. }
-                    | DropClassification::JoinPending { .. } => {
-                        if verify_typed_sas(&drop.sas, target_code) {
-                            matched.push(MatchedOwnerDrop {
-                                door_id,
-                                close_door_after,
-                                sk_opener: sk_opener.clone(),
-                                drop,
-                                classification: class,
-                            });
-                        }
-                    }
-                }
-            }
-            if !stale_or_invalid_drop_ids.is_empty() {
-                let _ = ack_pobox_door_drops(
-                    &client,
-                    &sk_opener,
-                    &rec.group_id,
-                    &door_id,
-                    &stale_or_invalid_drop_ids,
-                )
-                .await;
-            }
-        }
+    let member_sk = (role == CodeScanRole::Member)
+        .then(|| load_or_init_master_seed(&hot).map(|s| derive_pen_transport_key(&s, &rec.group_id)))
+        .transpose()?;
+    let (mut approved_count, mut shown_any_prompt, mut has_open_door, mut emitted_any_action) = (0usize, false, false, false);
 
-        if matched.is_empty() {
-            bail!("no pending request matched the provided verification code");
-        }
-        if matched.len() > 1 {
-            if door_id_hex.is_none() {
-                bail!(
-                    "ambiguous verification code matched {} pending requests; pass --door-id <32-hex> to disambiguate",
-                    matched.len()
-                );
+    for door_id in door_ids {
+        let (sk_opener, scan_mode) = match role {
+            CodeScanRole::Member => {
+                let sk = member_sk.as_ref().expect("Member").clone();
+                let pk = sk.public_key();
+                (sk, DoorScanMode::OwnDevice { is_owner_device: false, member_pk: pk })
             }
-            bail!(
-                "ambiguous verification code matched {} pending requests on the specified door",
-                matched.len()
-            );
-        }
-
-        let item = matched.remove(0);
-        let now_unix = unix_now_secs();
-        let interactive_tty = io.is_foreground_tty() && !json;
-        let approved_count = match item.classification {
-            DropClassification::AddOwnBackfill { .. } => {
-                let sk_owner = ensure_cached_owner_sk(
-                    &mut cached_sk_owner,
-                    &mut store,
-                    &owner,
-                    rec.group_id,
-                    &rec.pen_slug,
-                    &pw_source,
-                )?;
-                let (state, mut hydrated) =
-                    sync_and_hydrate(&mut store, &hot, &client, sk_owner, &rec.group_id).await?;
-                if let Some((backfilled_handle, _)) = backfill_owner_own_device_directory_if_missing(
-                    &mut store,
-                    &hot,
-                    &owner,
-                    &client,
-                    sk_owner,
-                    &state,
-                    &mut hydrated,
-                    &rec.device_pubkey,
-                    &item.drop.knock.pk_device,
-                    item.drop.knock.device_name.clone(),
-                    true,
-                )
-                .await?
-                {
-                    let _ = ack_pobox_door_drops(
-                        &client,
-                        &item.sk_opener,
-                        &rec.group_id,
-                        &item.door_id,
-                        &[item.drop.drop_id],
-                    )
-                    .await;
-                    if !json {
-                        io.write_output(&format!(
-                            "Backfilled directory entry for '{}' ({}).\n",
-                            crate::tui::sanitize_single_line(&backfilled_handle),
-                            crate::tui::sanitize_single_line(&item.drop.knock.device_name),
-                        ))?;
-                    }
+            CodeScanRole::Owner => {
+                if door_close_may_need_owner_key(&hot, rec.group_id, &door_id) {
+                    let _ = ensure_cached_owner_sk(&mut cached_sk_owner, &mut store, &owner, rec.group_id, &rec.pen_slug, &pw_source)?;
                 }
-                0usize
+                (resolve_door_opener_key(&hot, &owner, rec.group_id, &door_id)?, DoorScanMode::OwnerAll)
             }
-            DropClassification::AddOwnPending { .. } => {
-                let sk_owner = ensure_cached_owner_sk(
-                    &mut cached_sk_owner,
-                    &mut store,
-                    &owner,
-                    rec.group_id,
-                    &rec.pen_slug,
-                    &pw_source,
-                )?;
-                let approved = approve_pobox_owner_own_device_drop(
-                    &mut store,
-                    &hot,
-                    &owner,
-                    &client,
-                    sk_owner,
-                    &item.sk_opener,
-                    &item.drop,
-                    true,
-                    false,
-                )
-                .await?;
-                if json {
-                    io.write_output(&format!("{}\n", serde_json::to_string_pretty(&approved)?))?;
-                } else {
-                    let safe_handle = crate::tui::sanitize_single_line(&approved.handle);
-                    let safe_device = crate::tui::sanitize_single_line(&approved.device_name);
-                    let safe_pen = crate::tui::sanitize_single_line(&approved.pen_slug);
-                    let mode = if approved.is_host {
-                        "desktop hosting enabled"
-                    } else {
-                        "client-only"
-                    };
-                    io.write_output(&format!(
-                        "Approved '{safe_handle}' ({safe_device}) for pen '{safe_pen}' ({mode}).\n"
-                    ))?;
-                }
-                if !approved.door_closed {
-                    warn_single_use_close_failed(io, "approved device", &item.door_id, &rec.pen_slug)?;
-                }
-                1usize
-            }
-            DropClassification::JoinBackfill {
-                normalized_handle,
-                is_owner_handle_collision,
-                retired,
-            } => {
-                if is_owner_handle_collision && !interactive_tty {
-                    bail!(
-                        "backfilling '{}' under the owner handle requires explicit OWNER-HANDLE confirmation in an interactive TTY (cannot be approved non-interactively with --code)",
-                        crate::tui::sanitize_single_line(&normalized_handle)
-                    );
-                }
-                if let RetiredHandleInspection::ActiveRestore { ref member_id_hex } = retired
-                    && !interactive_tty
-                {
-                    bail!(
-                        "restoring retired handle '@{}' (member_id {member_id_hex}) requires explicit interactive confirmation in a TTY (cannot be approved non-interactively with --code)",
-                        crate::tui::sanitize_single_line(&normalized_handle)
-                    );
-                }
-                let confirm_owner_handle = if is_owner_handle_collision {
-                    match prompt_exact_token(
-                        io,
-                        "Type OWNER-HANDLE to backfill this device under the owner handle [anything else cancels]: ",
-                        "OWNER-HANDLE",
-                    )? {
-                        PromptOutcome::Matched(_) => true,
-                        PromptOutcome::Mismatch => bail!("owner-handle confirmation mismatch; canceled"),
-                        PromptOutcome::Eof => bail!("canceled (EOF)"),
-                    }
-                } else {
-                    false
-                };
-                let confirmed_restore_handle =
-                    if let RetiredHandleInspection::ActiveRestore { member_id_hex } = retired {
-                        let safe_handle = crate::tui::sanitize_single_line(&normalized_handle);
-                        let prompt = format!(
-                            "Type '{safe_handle}' to confirm restoring @{safe_handle}'s original identity (member_id {member_id_hex}) [anything else cancels]: "
-                        );
-                        match prompt_exact_token(io, &prompt, &normalized_handle)? {
-                            PromptOutcome::Matched(_) => Some(normalized_handle.clone()),
-                            PromptOutcome::Mismatch => bail!("restore handle confirmation mismatch; canceled"),
-                            PromptOutcome::Eof => bail!("canceled (EOF)"),
-                        }
-                    } else {
-                        None
-                    };
-                let sk_owner = ensure_cached_owner_sk(
-                    &mut cached_sk_owner,
-                    &mut store,
-                    &owner,
-                    rec.group_id,
-                    &rec.pen_slug,
-                    &pw_source,
-                )?;
-                let (state, mut hydrated) =
-                    sync_and_hydrate(&mut store, &hot, &client, sk_owner, &rec.group_id).await?;
-                reconcile_retired_handles_with_state(&state, &mut hydrated.snapshot, now_unix);
-                if backfill_join_drop_directory_if_missing(
-                    &mut store,
-                    &hot,
-                    &owner,
-                    &client,
-                    sk_owner,
-                    &state,
-                    &mut hydrated,
-                    &rec.device_pubkey,
-                    &item.drop.knock.pk_device,
-                    normalized_handle.clone(),
-                    item.drop.knock.device_name.clone(),
-                    confirm_owner_handle,
-                    confirmed_restore_handle.as_deref(),
-                )
-                .await?
-                .is_some()
-                {
-                    let _ = ack_pobox_door_drops(
-                        &client,
-                        &item.sk_opener,
-                        &rec.group_id,
-                        &item.door_id,
-                        &[item.drop.drop_id],
-                    )
-                    .await;
-                    if !json {
-                        io.write_output(&format!(
-                            "Backfilled directory entry for '{}' ({}).\n",
-                            crate::tui::sanitize_single_line(&normalized_handle),
-                            crate::tui::sanitize_single_line(&item.drop.knock.device_name),
-                        ))?;
-                    }
-                }
-                0usize
-            }
-            DropClassification::JoinPending {
-                normalized_handle,
-                is_owner_handle_collision,
-                retired,
-            } => {
-                match &retired {
-                    RetiredHandleInspection::Expired | RetiredHandleInspection::Stale => {
-                        let stale_key = matches!(retired, RetiredHandleInspection::Stale)
-                            .then(|| normalized_handle.clone());
-                        store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-                            updated_rec.prune_expired_pending_restores(now_unix);
-                            if let Some(ref key) = stale_key {
-                                updated_rec.pending_restored_member_ids.remove(key);
-                            }
-                            Ok(())
-                        })?;
-                    }
-                    _ => {}
-                }
-                if let Some(block_err) = retired.cli_block_error(&normalized_handle, &rec.pen_slug)
-                {
-                    bail!("{block_err}");
-                }
-                if let RetiredHandleInspection::ActiveRestore { ref member_id_hex } = retired
-                    && !interactive_tty
-                {
-                    bail!(
-                        "restoring retired handle '@{}' (member_id {member_id_hex}) requires explicit interactive confirmation in a TTY (cannot be approved non-interactively with --code)",
-                        crate::tui::sanitize_single_line(&normalized_handle)
-                    );
-                }
-                if is_owner_handle_collision && !interactive_tty {
-                    bail!(
-                        "approving '{}' under the owner handle requires explicit OWNER-HANDLE confirmation in an interactive TTY (cannot be approved non-interactively with --code)",
-                        crate::tui::sanitize_single_line(&normalized_handle)
-                    );
-                }
-                let confirmed_restore_handle =
-                    if let RetiredHandleInspection::ActiveRestore { member_id_hex } = retired {
-                        let safe_handle = crate::tui::sanitize_single_line(&normalized_handle);
-                        let prompt = format!(
-                            "Type '{safe_handle}' to confirm restoring @{safe_handle}'s original identity (member_id {member_id_hex}) [anything else cancels]: "
-                        );
-                        match prompt_exact_token(io, &prompt, &normalized_handle)? {
-                            PromptOutcome::Matched(_) => Some(normalized_handle.clone()),
-                            PromptOutcome::Mismatch => {
-                                bail!("restore handle confirmation mismatch; canceled")
-                            }
-                            PromptOutcome::Eof => bail!("canceled (EOF)"),
-                        }
-                    } else {
-                        None
-                    };
-                let confirm_owner_handle = if is_owner_handle_collision {
-                    io.write_prompt(&format!(
-                        "\nWARNING: knock for '{}' uses the owner's handle; host/server role will be forced OFF.\n\n",
-                        crate::tui::sanitize_single_line(&normalized_handle),
-                    ))?;
-                    match prompt_exact_token(
-                        io,
-                        "Type OWNER-HANDLE to approve this device under the owner handle [anything else cancels]: ",
-                        "OWNER-HANDLE",
-                    )? {
-                        PromptOutcome::Matched(_) => true,
-                        PromptOutcome::Mismatch => {
-                            bail!("owner-handle confirmation mismatch; canceled")
-                        }
-                        PromptOutcome::Eof => bail!("canceled (EOF)"),
-                    }
-                } else {
-                    false
-                };
-                let sk_owner = ensure_cached_owner_sk(
-                    &mut cached_sk_owner,
-                    &mut store,
-                    &owner,
-                    rec.group_id,
-                    &rec.pen_slug,
-                    &pw_source,
-                )?;
-                let approved = approve_pobox_join_drop(
-                    &mut store,
-                    &hot,
-                    &owner,
-                    &client,
-                    sk_owner,
-                    &item.drop,
-                    true,
-                    false,
-                    None,
-                    confirm_owner_handle,
-                    confirmed_restore_handle.as_deref(),
-                    item.close_door_after,
-                )
-                .await?;
-                if json {
-                    io.write_output(&format!("{}\n", serde_json::to_string_pretty(&approved)?))?;
-                } else {
-                    io.write_output(&format!(
-                        "Approved '{}' ({}) for pen '{}'.\n",
-                        crate::tui::sanitize_single_line(&approved.handle),
-                        crate::tui::sanitize_single_line(&approved.device_name),
-                        crate::tui::sanitize_single_line(&approved.pen_slug),
-                    ))?;
-                }
-                if !approved.door_closed && item.close_door_after {
-                    warn_single_use_close_failed(io, "approved device", &item.door_id, &rec.pen_slug)?;
-                }
-                1usize
-            }
-            _ => unreachable!("matched only actionable variants"),
         };
 
-        return Ok(approved_count);
+        let scanned = scan_single_door_batch(&mut store, &hot, &client, &rec, &sk_opener, &door_id, scan_mode, None, unix_now_secs()).await?;
+        let nstyle = if role == CodeScanRole::Member { NoticeStyle::MemberInbox } else { NoticeStyle::SilentAlreadyActive };
+        for notice in &scanned.notices {
+            emit_door_drop_notice(io, notice, nstyle)?;
+        }
+
+        let (mut door_closed, mut door_forwarded, mut hit_eof) = (false, false, false);
+        let mut ack_ids = scanned.auto_ack_ids;
+        let prompt_ctx = if role == CodeScanRole::Member { DropPromptCtx::InboxMember } else { DropPromptCtx::InboxOwner };
+
+        for item in scanned.items {
+            if role == CodeScanRole::Member && !matches!(item.classification, DropClassification::AddOwnPending { .. }) {
+                continue;
+            }
+            if let DropClassification::JoinPending { ref normalized_handle, ref retired, .. } = item.classification
+                && let Some(block_err) = retired.cli_block_error(normalized_handle, &rec.pen_slug)
+            {
+                bail!("{block_err}");
+            }
+            let (typed_sas, commit_opts) = match prompt_scanned_drop_decision(io, &item, role == CodeScanRole::Owner, prompt_ctx, &mut shown_any_prompt)? {
+                DoorDropDecision::Approve { typed_sas, opts } => (typed_sas, opts),
+                DoorDropDecision::Decline => { ack_ids.push(item.drop.drop_id); continue; }
+                DoorDropDecision::Skip => continue,
+                DoorDropDecision::Stop => { hit_eof = true; break; }
+            };
+
+            let is_backfill = matches!(item.classification, DropClassification::AddOwnBackfill { .. } | DropClassification::JoinBackfill { .. });
+            let sas_proof = if matches!(item.classification, DropClassification::JoinBackfill { .. }) {
+                CommitSasProof::JoinBackfillOnly
+            } else {
+                let Some(code) = typed_sas else { continue; };
+                CommitSasProof::TypedCode(code)
+            };
+            let matched = MatchedCodeDrop {
+                door_id, close_door_after: item.close_door_after, sk_opener: sk_opener.clone(),
+                drop: item.drop, classification: item.classification,
+            };
+            match commit_scanned_drop(
+                &mut store, &hot, &owner, &client, &rec, role, &matched, sas_proof, commit_opts,
+                |s, o| Ok(ensure_cached_owner_sk(&mut cached_sk_owner, s, o, rec.group_id, &rec.pen_slug, &pw_source)?.clone()),
+            ).await {
+                Ok(outcome) => {
+                    let (count, closed, acted) = emit_committed_drop_output(io, &outcome, &door_id, &rec.pen_slug, emit_style)?;
+                    approved_count += count;
+                    emitted_any_action |= acted;
+                    if role == CodeScanRole::Member { door_forwarded = true; door_closed = closed; break; }
+                    if closed { door_closed = true; break; }
+                }
+                Err(err) if is_backfill => {
+                    let dev = crate::tui::sanitize_single_line(&matched.drop.knock.device_name);
+                    let emsg = crate::tui::sanitize_single_line(&err.to_string());
+                    match &matched.classification {
+                        DropClassification::JoinBackfill { normalized_handle, .. } => io.write_prompt(&format!(
+                            "Warning: skipping directory backfill for '{}' ({dev}): {emsg}\n",
+                            crate::tui::sanitize_single_line(normalized_handle),
+                        ))?,
+                        _ => io.write_prompt(&format!("Warning: skipping directory backfill for '{dev}': {emsg}\n"))?,
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let tracks = if role == CodeScanRole::Member {
+            scanned.door_kind == DoorKind::AddOwnDevice
+        } else {
+            matches!(scanned.door_kind, DoorKind::JoinPen | DoorKind::AddOwnDevice)
+        };
+        if tracks && !door_closed { has_open_door = true; }
+        if !door_closed && !door_forwarded && !ack_ids.is_empty()
+            && let Err(err) = ack_pobox_door_drops(&client, &sk_opener, &rec.group_id, &door_id, &ack_ids).await
+        {
+            let lbl = if role == CodeScanRole::Member { "invalid/rejected" } else { "stale/invalid" };
+            io.write_prompt(&format!("Warning: failed acknowledging {lbl} drops on door {}: {err}\n", &hex::encode(door_id)[..8]))?;
+        }
+        if hit_eof {
+            let kind = if role == CodeScanRole::Member { "own-device request(s)" } else { "join request(s)" };
+            return Err(approve_pending_eof_error(io.is_interactive(), kind));
+        }
     }
 
-    let mut approved_count = 0usize;
-    let mut shown_any_prompt = false;
-    let mut has_open_door = false;
-    let mut emitted_any_action = false;
-
-    // 1. Open `JoinPen` and owner-opened `AddOwnDevice` door drops (interactive TTY).
-    let door_ids = target_door_ids_for_pen(&store, rec.group_id, door_id_hex)?;
-    for door_id in door_ids {
-        // Unlock `sk_owner` up front ONLY when the door itself requires `sk_owner` (`JoinPen`).
-        // Owner-opened `AddOwnDevice` doors authenticate via `sk_transport` and unlock lazily at commit.
-        if door_close_may_need_owner_key(&hot, rec.group_id, &door_id) {
-            let _ = ensure_cached_owner_sk(
-                &mut cached_sk_owner,
-                &mut store,
-                &owner,
-                rec.group_id,
-                &rec.pen_slug,
-                &pw_source,
-            )?;
-        }
-        let sk_opener = resolve_door_opener_key(&hot, &owner, rec.group_id, &door_id)?;
-        let batch = fetch_and_verify_door_drops(&hot, &client, &sk_opener, &door_id).await?;
-        let (mut state, mut hydrated) =
-            sync_and_hydrate(&mut store, &hot, &client, &sk_opener, &rec.group_id).await?;
-        if batch.door_kind == DoorKind::JoinPen {
-            reconcile_retired_handles_with_state(&state, &mut hydrated.snapshot, unix_now_secs());
-        }
-        let owner_handle = hydrated
-            .snapshot
-            .members
-            .get(&rec.device_pubkey)
-            .and_then(|m| normalize_member_handle(&m.handle).ok());
-
-        let close_door_after = batch.max_drops == 1;
-        let (mut door_closed, mut hit_eof) = (false, false);
-        let mut stale_or_invalid_drop_ids: Vec<[u8; 32]> =
-            if matches!(batch.door_kind, DoorKind::JoinPen | DoorKind::AddOwnDevice) {
-                batch.invalid_drop_ids.clone()
-            } else {
-                Vec::new()
-            };
-        for drop in &batch.drops {
-            let now_unix = unix_now_secs();
-            let current_rec = store.get_pen(&rec.group_id).cloned().unwrap_or_else(|| rec.clone());
-            match classify_door_drop(
-                drop,
-                &current_rec,
-                &state,
-                &hydrated.snapshot,
-                true,
-                true,
-                owner_handle.as_deref(),
-                owner_handle.as_deref(),
-                None,
-                now_unix,
-            ) {
-                DropClassification::Ignore => continue,
-                DropClassification::RejectAddOwnWantsHost => {
-                    stale_or_invalid_drop_ids.push(drop.drop_id);
-                    io.write_prompt(&format!(
-                        "Rejected AddOwnDevice drop for '{}': server/host role is forbidden.\n",
-                        crate::tui::sanitize_single_line(&drop.knock.device_name),
-                    ))?;
-                }
-                DropClassification::AlreadyRevoked => {
-                    stale_or_invalid_drop_ids.push(drop.drop_id);
-                    io.write_prompt(&format!(
-                        "Skipping previously revoked device {} ({}).\n",
-                        crate::tui::sanitize_single_line(&drop.knock.device_name),
-                        drop.fingerprint,
-                    ))?;
-                }
-                DropClassification::AlreadyActiveInDirectory => {
-                    stale_or_invalid_drop_ids.push(drop.drop_id);
-                }
-                DropClassification::RejectInvalidHandle(err) => {
-                    stale_or_invalid_drop_ids.push(drop.drop_id);
-                    io.write_prompt(&format!(
-                        "Skipping drop with invalid handle '{}': {}\n",
-                        crate::tui::sanitize_single_line(&drop.knock.handle),
-                        crate::tui::sanitize_single_line(&err.to_string()),
-                    ))?;
-                }
-                DropClassification::AddOwnBackfill { .. } => {
-                    write_prompt_sep(io, &mut shown_any_prompt)?;
-                    io.write_prompt(&format_drop_summary_with_color(
-                        drop,
-                        owner_handle.as_deref(),
-                        Some("own-device (backfill)"),
-                        io.use_stderr_color(),
-                    ))?;
-                    io.write_prompt(&format!(
-                        "NOTE: device '{}' is already active in Layer-0 but missing its encrypted directory entry under the owner's handle.\n",
-                        crate::tui::sanitize_single_line(&drop.knock.device_name),
-                    ))?;
-                    let outcome = prompt_typed_sas_outcome(
-                        io,
-                        &drop.sas,
-                        "Type the 6-digit verify code to backfill this device under the owner handle [anything else skips]: ",
-                    )?;
-                    match eval_prompt_step(
-                        io,
-                        outcome,
-                        "Verification code mismatch; skipping own-device directory backfill.\n",
-                    )? {
-                        StepAction::Proceed => {}
-                        StepAction::Skip => continue,
-                        StepAction::Eof => {
-                            hit_eof = true;
-                            break;
-                        }
-                    }
-                    let sk_owner = ensure_cached_owner_sk(
-                        &mut cached_sk_owner,
-                        &mut store,
-                        &owner,
-                        rec.group_id,
-                        &rec.pen_slug,
-                        &pw_source,
-                    )?;
-                    match backfill_owner_own_device_directory_if_missing(
-                        &mut store,
-                        &hot,
-                        &owner,
-                        &client,
-                        sk_owner,
-                        &state,
-                        &mut hydrated,
-                        &rec.device_pubkey,
-                        &drop.knock.pk_device,
-                        drop.knock.device_name.clone(),
-                        true,
-                    )
-                    .await
-                    {
-                        Ok(Some((backfilled_handle, _))) => {
-                            stale_or_invalid_drop_ids.push(drop.drop_id);
-                            emitted_any_action = true;
-                            if !json {
-                                io.write_output(&format!(
-                                    "Backfilled directory entry for '{}' ({}).\n",
-                                    crate::tui::sanitize_single_line(&backfilled_handle),
-                                    crate::tui::sanitize_single_line(&drop.knock.device_name),
-                                ))?;
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(err) => io.write_prompt(&format!(
-                            "Warning: skipping directory backfill for '{}': {}\n",
-                            crate::tui::sanitize_single_line(&drop.knock.device_name),
-                            crate::tui::sanitize_single_line(&err.to_string()),
-                        ))?,
-                    }
-                }
-                DropClassification::AddOwnPending { .. } => {
-                    write_prompt_sep(io, &mut shown_any_prompt)?;
-                    io.write_prompt(&format_drop_summary_with_color(
-                        drop,
-                        owner_handle.as_deref(),
-                        Some("desktop (hosting enabled)"),
-                        io.use_stderr_color(),
-                    ))?;
-                    match prompt_sas_decision(io, &drop.sas, POBOX_TYPED_SAS_PROMPT)? {
-                        SasDecision::Approve => {}
-                        SasDecision::Decline => {
-                            stale_or_invalid_drop_ids.push(drop.drop_id);
-                            io.write_prompt("Declined own-device request.\n")?;
-                            continue;
-                        }
-                        SasDecision::Skip => {
-                            io.write_prompt("Skipped own-device request.\n")?;
-                            continue;
-                        }
-                        SasDecision::Mismatch => {
-                            io.write_prompt(
-                                "Verification code mismatch; skipping own-device request.\n",
-                            )?;
-                            continue;
-                        }
-                        SasDecision::Eof => {
-                            hit_eof = true;
-                            break;
-                        }
-                    }
-                    let sk_owner = ensure_cached_owner_sk(
-                        &mut cached_sk_owner,
-                        &mut store,
-                        &owner,
-                        rec.group_id,
-                        &rec.pen_slug,
-                        &pw_source,
-                    )?;
-                    let approved = approve_pobox_owner_own_device_drop(
-                        &mut store,
-                        &hot,
-                        &owner,
-                        &client,
-                        sk_owner,
-                        &sk_opener,
-                        drop,
-                        true,
-                        false,
-                    )
-                    .await?;
+    if role == CodeScanRole::Owner {
+        let sk_owner = ensure_cached_owner_sk(&mut cached_sk_owner, &mut store, &owner, rec.group_id, &rec.pen_slug, &pw_source)?;
+        let req_batch = list_pobox_owner_requests(&mut store, &hot, &owner, &client, sk_owner, &rec.group_id).await?;
+        for req in &req_batch.requests {
+            if !req.already_active && !req.already_revoked {
+                write_prompt_sep(io, &mut shown_any_prompt)?;
+                let mch = store.get_pen(&rec.group_id).and_then(|r| r.directory.as_ref()).is_none_or(|d| d.members_can_host);
+                let role_str = if !mch { "client-only (pen policy members_can_host=off)" } else { "desktop (hosting enabled)" };
+                io.write_prompt(&format!(
+                    "Owner device-add request for pen '{}':\n  Requested by: @{}/{} (from directory)\n  New device:   {} [{}]\n  Role:         {role_str}\n\nApprove this device? [y/N]: ",
+                    style::pen_name(&crate::tui::sanitize_single_line(&rec.pen_slug), io.use_stderr_color()),
+                    crate::tui::sanitize_single_line(&req.authoritative_handle),
+                    crate::tui::sanitize_single_line(&req.requester_device_name),
+                    crate::tui::sanitize_single_line(&req.knock.device_name),
+                    req.fingerprint,
+                ))?;
+                let Some(line) = io.read_line()? else {
+                    return Err(approve_pending_eof_error(io.is_interactive(), "device-add request(s)"));
+                };
+                if !line.trim().eq_ignore_ascii_case("y") && !line.trim().eq_ignore_ascii_case("yes") { continue; }
+            }
+            match process_pobox_owner_request(&mut store, &hot, &owner, &client, sk_owner, req, false).await? {
+                OwnerRequestAction::ApprovedAndAcked(approved) => {
                     approved_count += 1;
-                    (state, hydrated) =
-                        sync_and_hydrate(&mut store, &hot, &client, sk_owner, &rec.group_id)
-                            .await?;
-
-                    if json {
-                        io.write_output(&format!("{}\n", serde_json::to_string_pretty(&approved)?))?;
-                    } else {
-                        let safe_handle = crate::tui::sanitize_single_line(&approved.handle);
-                        let safe_device = crate::tui::sanitize_single_line(&approved.device_name);
-                        let safe_pen = crate::tui::sanitize_single_line(&approved.pen_slug);
-                        let mode = if approved.is_host {
-                            "desktop hosting enabled"
-                        } else {
-                            "client-only"
-                        };
-                        io.write_output(&format!(
-                            "Approved '{safe_handle}' ({safe_device}) for pen '{safe_pen}' ({mode}).\n"
-                        ))?;
-                    }
-
-                    if approved.door_closed {
-                        door_closed = true;
-                        break;
-                    }
-                    warn_single_use_close_failed(io, "approved device", &door_id, &rec.pen_slug)?;
-                }
-                DropClassification::JoinBackfill {
-                    normalized_handle,
-                    is_owner_handle_collision,
-                    retired,
-                } => {
-                    let confirm_owner_handle = if is_owner_handle_collision {
-                        write_prompt_sep(io, &mut shown_any_prompt)?;
-                        io.write_prompt(&format!(
-                            "WARNING: backfilling directory entry for '{}' ({}) uses the owner's handle; host/server role must be OFF.\n\n",
-                            crate::tui::sanitize_single_line(&normalized_handle),
-                            crate::tui::sanitize_single_line(&drop.knock.device_name),
-                        ))?;
-                        let outcome = prompt_exact_token(
-                            io,
-                            "Type OWNER-HANDLE to backfill this device under the owner handle [anything else skips]: ",
-                            "OWNER-HANDLE",
-                        )?;
-                        match eval_prompt_step(
-                            io,
-                            outcome,
-                            "Owner-handle confirmation mismatch; skipping backfill.\n",
-                        )? {
-                            StepAction::Proceed => true,
-                            StepAction::Skip => continue,
-                            StepAction::Eof => {
-                                hit_eof = true;
-                                break;
-                            }
-                        }
-                    } else {
-                        false
-                    };
-                    let confirmed_restore_handle =
-                        if let RetiredHandleInspection::ActiveRestore { member_id_hex } = retired {
-                            write_prompt_sep(io, &mut shown_any_prompt)?;
-                            let safe_handle = crate::tui::sanitize_single_line(&normalized_handle);
-                            io.write_prompt(&format!(
-                                "WARNING: This approval RESTORES @{safe_handle}'s original identity (member_id {member_id_hex}): they will inherit all app accounts keyed to @{safe_handle}.\n\n"
-                            ))?;
-                            let prompt = format!(
-                                "Type '{safe_handle}' to confirm restoring @{safe_handle}'s original identity [anything else skips]: "
-                            );
-                            let outcome = prompt_exact_token(io, &prompt, &normalized_handle)?;
-                            match eval_prompt_step(
-                                io,
-                                outcome,
-                                "Restore handle confirmation mismatch; skipping backfill.\n",
-                            )? {
-                                StepAction::Proceed => Some(normalized_handle.clone()),
-                                StepAction::Skip => continue,
-                                StepAction::Eof => {
-                                    hit_eof = true;
-                                    break;
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                    let sk_owner = cached_sk_owner.as_ref().expect("JoinPen unlocked sk_owner");
-                    match backfill_join_drop_directory_if_missing(
-                        &mut store,
-                        &hot,
-                        &owner,
-                        &client,
-                        sk_owner,
-                        &state,
-                        &mut hydrated,
-                        &rec.device_pubkey,
-                        &drop.knock.pk_device,
-                        normalized_handle.clone(),
-                        drop.knock.device_name.clone(),
-                        confirm_owner_handle,
-                        confirmed_restore_handle.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(Some(_)) => {
-                            stale_or_invalid_drop_ids.push(drop.drop_id);
-                            emitted_any_action = true;
-                            if !json {
-                                io.write_output(&format!(
-                                    "Backfilled directory entry for '{}' ({}).\n",
-                                    crate::tui::sanitize_single_line(&normalized_handle),
-                                    crate::tui::sanitize_single_line(&drop.knock.device_name),
-                                ))?;
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(err) => io.write_prompt(&format!(
-                            "Warning: skipping directory backfill for '{}' ({}): {}\n",
-                            crate::tui::sanitize_single_line(&normalized_handle),
-                            crate::tui::sanitize_single_line(&drop.knock.device_name),
-                            crate::tui::sanitize_single_line(&err.to_string()),
-                        ))?,
-                    }
-                }
-                DropClassification::JoinPending {
-                    normalized_handle,
-                    is_owner_handle_collision,
-                    retired,
-                } => {
-                    match &retired {
-                        RetiredHandleInspection::Expired | RetiredHandleInspection::Stale => {
-                            let stale_key = matches!(retired, RetiredHandleInspection::Stale)
-                                .then(|| normalized_handle.clone());
-                            store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-                                updated_rec.prune_expired_pending_restores(now_unix);
-                                if let Some(ref key) = stale_key {
-                                    updated_rec.pending_restored_member_ids.remove(key);
-                                }
-                                Ok(())
-                            })?;
-                        }
-                        _ => {}
-                    }
-                    if let Some(block_err) =
-                        retired.cli_block_error(&normalized_handle, &rec.pen_slug)
-                    {
-                        bail!("{block_err}");
-                    }
-
-                    write_prompt_sep(io, &mut shown_any_prompt)?;
-                    let join_role = if is_owner_handle_collision {
-                        "client-only (owner-handle collision)"
-                    } else if !drop.knock.wants_host {
-                        "client-only"
-                    } else if !hydrated.snapshot.members_can_host {
-                        "client-only (pen policy members_can_host=off)"
-                    } else {
-                        "desktop (hosting enabled)"
-                    };
-                    io.write_prompt(&format_drop_summary_with_color(
-                        drop,
-                        None,
-                        Some(join_role),
-                        io.use_stderr_color(),
-                    ))?;
-                    if let RetiredHandleInspection::ActiveRestore { ref member_id_hex } = retired {
-                        let safe_handle = crate::tui::sanitize_single_line(&normalized_handle);
-                        io.write_prompt(&format!(
-                            "\nWARNING: This approval RESTORES @{safe_handle}'s original identity (member_id {member_id_hex}): they will inherit all app accounts keyed to @{safe_handle}.\n\n"
-                        ))?;
-                    }
-                    match prompt_sas_decision(io, &drop.sas, POBOX_TYPED_SAS_PROMPT)? {
-                        SasDecision::Approve => {}
-                        SasDecision::Decline => {
-                            stale_or_invalid_drop_ids.push(drop.drop_id);
-                            io.write_prompt("Declined join request.\n")?;
-                            continue;
-                        }
-                        SasDecision::Skip => {
-                            io.write_prompt("Skipped join request.\n")?;
-                            continue;
-                        }
-                        SasDecision::Mismatch => {
-                            io.write_prompt(
-                                "Verification code mismatch; skipping join request.\n",
-                            )?;
-                            continue;
-                        }
-                        SasDecision::Eof => {
-                            hit_eof = true;
-                            break;
-                        }
-                    }
-
-                    let confirmed_restore_handle =
-                        if let RetiredHandleInspection::ActiveRestore { member_id_hex } = retired {
-                            let safe_handle = crate::tui::sanitize_single_line(&normalized_handle);
-                            let prompt = format!(
-                                "Type '{safe_handle}' to confirm restoring @{safe_handle}'s original identity (member_id {member_id_hex}) [anything else skips]: "
-                            );
-                            let outcome = prompt_exact_token(io, &prompt, &normalized_handle)?;
-                            match eval_prompt_step(
-                                io,
-                                outcome,
-                                "Restore handle confirmation mismatch; skipping drop.\n",
-                            )? {
-                                StepAction::Proceed => Some(normalized_handle.clone()),
-                                StepAction::Skip => continue,
-                                StepAction::Eof => {
-                                    hit_eof = true;
-                                    break;
-                                }
-                            }
-                        } else {
-                            None
-                        };
-
-                    let confirm_owner_handle = if is_owner_handle_collision {
-                        io.write_prompt(&format!(
-                            "\nWARNING: knock for '{}' uses the owner's handle; host/server role will be forced OFF.\n\n",
-                            crate::tui::sanitize_single_line(&normalized_handle),
-                        ))?;
-                        let outcome = prompt_exact_token(
-                            io,
-                            "Type OWNER-HANDLE to approve this device under the owner handle [anything else skips]: ",
-                            "OWNER-HANDLE",
-                        )?;
-                        match eval_prompt_step(
-                            io,
-                            outcome,
-                            "Owner-handle confirmation mismatch; skipping drop.\n",
-                        )? {
-                            StepAction::Proceed => true,
-                            StepAction::Skip => continue,
-                            StepAction::Eof => {
-                                hit_eof = true;
-                                break;
-                            }
-                        }
-                    } else {
-                        false
-                    };
-
-                    let sk_owner = cached_sk_owner.as_ref().expect("JoinPen unlocked sk_owner");
-                    let approved = approve_pobox_join_drop(
-                        &mut store,
-                        &hot,
-                        &owner,
-                        &client,
-                        sk_owner,
-                        drop,
-                        true,
-                        false,
-                        None,
-                        confirm_owner_handle,
-                        confirmed_restore_handle.as_deref(),
-                        close_door_after,
-                    )
-                    .await?;
-                    approved_count += 1;
-                    (state, hydrated) =
-                        sync_and_hydrate(&mut store, &hot, &client, sk_owner, &rec.group_id)
-                            .await?;
-
                     if json {
                         io.write_output(&format!("{}\n", serde_json::to_string_pretty(&approved)?))?;
                     } else {
                         io.write_output(&format!(
-                            "Approved '{}' ({}) for pen '{}'.\n",
-                            crate::tui::sanitize_single_line(&approved.handle),
+                            "Approved device '{}' for '{}' in pen '{}'.\n",
                             crate::tui::sanitize_single_line(&approved.device_name),
+                            crate::tui::sanitize_single_line(&approved.handle),
                             crate::tui::sanitize_single_line(&approved.pen_slug),
                         ))?;
                     }
-
-                    if approved.door_closed {
-                        door_closed = true;
-                        break;
-                    } else if close_door_after {
-                        warn_single_use_close_failed(
-                            io,
-                            "approved device",
-                            &door_id,
-                            &rec.pen_slug,
-                        )?;
+                }
+                OwnerRequestAction::BackfilledDirectoryAndAcked { handle, device_name, .. } => {
+                    emitted_any_action = true;
+                    if !json {
+                        io.write_output(&format!(
+                            "Backfilled directory entry for '{}' ({}) and acknowledged.\n",
+                            crate::tui::sanitize_single_line(&handle),
+                            crate::tui::sanitize_single_line(&device_name),
+                        ))?;
                     }
                 }
+                OwnerRequestAction::AutoAckedAlreadyPresent { .. } | OwnerRequestAction::AutoAckedRevoked { .. } => {}
             }
-        }
-
-        if matches!(batch.door_kind, DoorKind::JoinPen | DoorKind::AddOwnDevice) && !door_closed {
-            has_open_door = true;
-        }
-        if !door_closed
-            && !stale_or_invalid_drop_ids.is_empty()
-            && let Err(err) = ack_pobox_door_drops(
-                &client,
-                &sk_opener,
-                &rec.group_id,
-                &door_id,
-                &stale_or_invalid_drop_ids,
-            )
-            .await
-        {
-            let short_door = &hex::encode(door_id)[..8];
-            io.write_prompt(&format!(
-                "Warning: failed acknowledging stale/invalid drops on door {short_door}: {err}\n",
-            ))?;
-        }
-        if hit_eof {
-            return Err(approve_pending_eof_error(
-                io.is_interactive(),
-                "join request(s)",
-            ));
-        }
-    }
-
-    // 2. Owner-lane `DeviceAddRequest` envelopes (`pobox/owner`).
-    let sk_owner = ensure_cached_owner_sk(
-        &mut cached_sk_owner,
-        &mut store,
-        &owner,
-        rec.group_id,
-        &rec.pen_slug,
-        &pw_source,
-    )?;
-    let req_batch =
-        list_pobox_owner_requests(&mut store, &hot, &owner, &client, sk_owner, &rec.group_id)
-            .await?;
-    for req in &req_batch.requests {
-        let needs_prompt = !req.already_active && !req.already_revoked;
-        if needs_prompt {
-            if shown_any_prompt {
-                io.write_prompt("\n")?;
-            }
-            shown_any_prompt = true;
-            let members_can_host = store
-                .get_pen(&rec.group_id)
-                .and_then(|r| r.directory.as_ref())
-                .is_none_or(|d| d.members_can_host);
-            let owner_req_role = if !members_can_host {
-                "client-only (pen policy members_can_host=off)"
-            } else {
-                "desktop (hosting enabled)"
-            };
-            io.write_prompt(&format!(
-                "Owner device-add request for pen '{}':\n  Requested by: @{}/{} (from directory)\n  New device:   {} [{}]\n  Role:         {owner_req_role}\n\nApprove this device? [y/N]: ",
-                style::pen_name(&crate::tui::sanitize_single_line(&rec.pen_slug), io.use_stderr_color()),
-                crate::tui::sanitize_single_line(&req.authoritative_handle),
-                crate::tui::sanitize_single_line(&req.requester_device_name),
-                crate::tui::sanitize_single_line(&req.knock.device_name),
-                req.fingerprint,
-            ))?;
-            let Some(line) = io.read_line()? else {
-                return Err(approve_pending_eof_error(
-                    io.is_interactive(),
-                    "device-add request(s)",
-                ));
-            };
-            let trimmed = line.trim();
-            if !trimmed.eq_ignore_ascii_case("y") && !trimmed.eq_ignore_ascii_case("yes") {
-                continue;
-            }
-        }
-        let action = process_pobox_owner_request(
-            &mut store,
-            &hot,
-            &owner,
-            &client,
-            sk_owner,
-            req,
-            false,
-        )
-        .await?;
-        match action {
-            OwnerRequestAction::ApprovedAndAcked(approved) => {
-                approved_count += 1;
-                if json {
-                    io.write_output(&format!("{}\n", serde_json::to_string_pretty(&approved)?))?;
-                } else {
-                    io.write_output(&format!(
-                        "Approved device '{}' for '{}' in pen '{}'.\n",
-                        crate::tui::sanitize_single_line(&approved.device_name),
-                        crate::tui::sanitize_single_line(&approved.handle),
-                        crate::tui::sanitize_single_line(&approved.pen_slug),
-                    ))?;
-                }
-            }
-            OwnerRequestAction::BackfilledDirectoryAndAcked {
-                handle,
-                device_name,
-                ..
-            } => {
-                emitted_any_action = true;
-                if !json {
-                    io.write_output(&format!(
-                        "Backfilled directory entry for '{}' ({}) and acknowledged.\n",
-                        crate::tui::sanitize_single_line(&handle),
-                        crate::tui::sanitize_single_line(&device_name),
-                    ))?;
-                }
-            }
-            OwnerRequestAction::AutoAckedAlreadyPresent { .. }
-            | OwnerRequestAction::AutoAckedRevoked { .. } => {}
         }
     }
 
     if !json && !shown_any_prompt && approved_count == 0 && !emitted_any_action {
-        let safe_slug = crate::tui::sanitize_single_line(&rec.pen_slug);
-        let hint = if has_open_door {
-            "Run 'hogman open --show' to view your active door key."
-        } else {
-            "Run 'hogman open' to open a door."
+        let slug = crate::tui::sanitize_single_line(&rec.pen_slug);
+        let (noun, hint) = match role {
+            CodeScanRole::Member => (
+                "own-device",
+                if has_open_door { "Run 'hogman open --show' to view your active door key.".to_owned() }
+                else { format!("Run 'hogman open --own-device --pen {slug}' to open an own-device door.") },
+            ),
+            CodeScanRole::Owner => (
+                "join",
+                if has_open_door { "Run 'hogman open --show' to view your active door key.".to_owned() }
+                else { "Run 'hogman open' to open a door.".to_owned() },
+            ),
         };
-        io.write_output(&format!(
-            "No pending join requests for pen '{safe_slug}'.\n{hint}\n"
-        ))?;
+        io.write_output(&format!("No pending {noun} requests for pen '{slug}'.\n{hint}\n"))?;
     }
-
     Ok(approved_count)
 }
 
@@ -4086,7 +1880,66 @@ mod tests {
 
     use super::*;
     use crate::cli::ScriptedIo;
-    use crate::ops::pobox_door::{SubmittedKnock, close_pobox_door, submit_pobox_knock};
+    use crate::ops::pobox_door::{
+        SubmittedKnock, approve_pobox_join_drop, approve_pobox_owner_own_device_drop,
+        backfill_owner_own_device_directory_if_missing, close_pobox_door,
+        fetch_and_verify_door_drops, submit_pobox_knock,
+    };
+    use crate::ops::{load_or_hydrate_directory, sync_authority_state_from_registry};
+    use hogman_dag::MAX_MEMBER_HANDLE_LEN;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_auto_approve_door_loop<IO: ApprovePromptIo, FShutdown: std::future::Future<Output = ()>, O: OwnerKeyVaultStore>(
+        store: &mut ClientStore, hot: &dyn HotKeychainStore, owner: &O, client: &RegistryClient,
+        sk_owner: &Ed25519SecretKey, opened: &OpenedPoboxDoor, cfg: AutoApproveLoopConfig,
+        shutdown: FShutdown, io: &mut IO,
+    ) -> anyhow::Result<usize> {
+        let mut handler = CliForegroundDoorHandler {
+            io, mode: DoorScanMode::AutoApprove, pen_slug: opened.pen_slug.clone(), door_id: opened.door_id,
+        };
+        Ok(run_foreground_door_session(
+            store, hot, owner, client, sk_owner, opened, DoorScanMode::AutoApprove, cfg, shutdown,
+            &mut handler, |_, _| Ok(sk_owner.clone()),
+        ).await?.completed_count)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_foreground_verify_door_loop<IO: ApprovePromptIo, FShutdown: std::future::Future<Output = ()>, O: OwnerKeyVaultStore>(
+        store: &mut ClientStore, hot: &dyn HotKeychainStore, owner: &O, client: &RegistryClient,
+        sk_owner: &Ed25519SecretKey, opened: &OpenedPoboxDoor, cfg: AutoApproveLoopConfig,
+        shutdown: FShutdown, io: &mut IO,
+    ) -> anyhow::Result<usize> {
+        let mut handler = CliForegroundDoorHandler {
+            io, mode: DoorScanMode::VerifyJoin, pen_slug: opened.pen_slug.clone(), door_id: opened.door_id,
+        };
+        Ok(run_foreground_door_session(
+            store, hot, owner, client, sk_owner, opened, DoorScanMode::VerifyJoin, cfg, shutdown,
+            &mut handler, |_, _| Ok(sk_owner.clone()),
+        ).await?.completed_count)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_foreground_own_device_door_loop<IO: ApprovePromptIo, FShutdown: std::future::Future<Output = ()>>(
+        store: &mut ClientStore, hot: &dyn HotKeychainStore, owner: &OwnerKeyVault,
+        client: &RegistryClient, sk_member: &Ed25519SecretKey, opened: &OpenedPoboxDoor,
+        cfg: AutoApproveLoopConfig, password_file: Option<&Path>, shutdown: FShutdown, io: &mut IO,
+    ) -> anyhow::Result<(usize, bool)> {
+        let interactive = io.is_interactive();
+        let gid = opened.group_id;
+        let scan_mode = DoorScanMode::OwnDevice { is_owner_device: false, member_pk: sk_member.public_key() };
+        let mut handler = CliForegroundDoorHandler {
+            io, mode: scan_mode, pen_slug: opened.pen_slug.clone(), door_id: opened.door_id,
+        };
+        let out = run_foreground_door_session(
+            store, hot, owner, client, sk_member, opened, scan_mode, cfg, shutdown, &mut handler,
+            |s, o| {
+                let pw = crate::cli::owner_unlock::PasswordSource::InteractiveOrFile { password_file, interactive };
+                crate::cli::owner_unlock::reconcile_and_unlock_pen_record(s, o, gid, true, &pw)?;
+                load_owner_secret_key(o, gid)
+            },
+        ).await?;
+        Ok((out.completed_count, out.door_already_closed))
+    }
     use crate::state::{
         HotKeychain, OwnerKeyVault, OwnerKeyVaultStore, load_door_secret, open_hot_keychain,
         open_owner_vault,
@@ -4446,12 +2299,12 @@ mod tests {
         assert_eq!(
             prompt_sas_decision(&mut io_int(&["123-456\n"]), "123-456", POBOX_TYPED_SAS_PROMPT)
                 .unwrap(),
-            SasDecision::Approve
+            SasDecision::Approve("123-456".to_owned())
         );
         assert_eq!(
             prompt_sas_decision(&mut io_int(&["123456\n"]), "123-456", POBOX_TYPED_SAS_PROMPT)
                 .unwrap(),
-            SasDecision::Approve
+            SasDecision::Approve("123456".to_owned())
         );
         assert_eq!(
             prompt_sas_decision(&mut io_int(&["y\n"]), "123-456", POBOX_TYPED_SAS_PROMPT).unwrap(),

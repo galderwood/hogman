@@ -10,7 +10,7 @@ use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 use hogman_dag::{
-    Ed25519PublicKey, RecoveryPhrase, normalize_and_validate_device_name, normalize_member_handle,
+    Ed25519PublicKey, RecoveryPhrase, normalize_and_validate_device_name,
     normalize_member_handle_for_write,
 };
 
@@ -24,16 +24,19 @@ use crate::cli::terminal::{
     resolve_default_device_name_non_interactive, sanitize_cli_display,
 };
 use crate::cli::{CliContext, DEFAULT_REGISTRY_URL, style};
+use crate::ops::recovery::session::{
+    BlankEnrollPreview, FreshRecoverySession, RecoveryGateInput, RecoveryModeSpec,
+    RecoveryPlanRequest, RecoverySession, StagedRecoverySession, is_host_flagged_for_grant,
+    parse_known_revoke_selection, plan_recovery_session, requires_flagged_revoke_prompt,
+    sort_recovery_devices, validate_recovery_pre_plan_gate,
+};
 use crate::ops::{
     BlankMachineEnrollConfig, RecoverRotateOwnerOutcome, RecoverRotateOwnerPlan,
-    RecoveryDeviceRiskFlag, RecoveryDeviceSummary, RecoveryExecuteOptions,
-    RecoveryRevocationPolicy, ReissuedHostGrant, StagedRecoveryState,
-    execute_recover_rotate_owner_with_options, plan_blank_machine_recovery,
-    plan_recover_rotate_owner_with_options, resolve_pen, resume_staged_recovery,
+    RecoveryDeviceRiskFlag, RecoveryDeviceSummary, RecoveryExecuteOptions, ReissuedHostGrant,
+    execute_recover_rotate_owner_with_options, resume_staged_recovery,
 };
 use crate::state::{
-    ClientStore, OwnerCustodyKind, OwnerKeyVaultStore, open_hot_keychain, open_owner_vault,
-    validate_new_owner_password,
+    ClientStore, open_hot_keychain, open_owner_vault, validate_new_owner_password,
 };
 
 const MAX_RECOVERY_PHRASE_FILE_BYTES: u64 = 1024;
@@ -186,82 +189,23 @@ pub struct RecoverCliOptions {
     pub clear_retired_handles: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ExplicitRecoverMode {
-    Stolen,
-    Revoke(BTreeSet<Ed25519PublicKey>),
-    RevokeNone,
-}
-
-fn parse_explicit_mode(opts: &RecoverCliOptions) -> anyhow::Result<Option<ExplicitRecoverMode>> {
-    let count = usize::from(opts.stolen)
-        + usize::from(opts.revoke_none)
-        + usize::from(!opts.revoke.is_empty());
-    if count > 1 {
-        bail!("--stolen, --revoke, and --revoke-none cannot be combined");
-    }
-    if opts.stolen {
-        return Ok(Some(ExplicitRecoverMode::Stolen));
-    }
-    if opts.revoke_none {
-        return Ok(Some(ExplicitRecoverMode::RevokeNone));
-    }
-    if !opts.revoke.is_empty() {
-        let mut parsed = BTreeSet::new();
-        for raw_pk in &opts.revoke {
-            let pk = Ed25519PublicKey::from_hex(raw_pk.trim())?;
-            pk.validate()?;
-            parsed.insert(pk);
-        }
-        return Ok(Some(ExplicitRecoverMode::Revoke(parsed)));
-    }
-    Ok(None)
-}
-
-fn initial_policy_for_mode(mode: Option<&ExplicitRecoverMode>) -> RecoveryRevocationPolicy {
-    match mode {
-        Some(ExplicitRecoverMode::Stolen) => RecoveryRevocationPolicy::Stolen,
-        Some(ExplicitRecoverMode::Revoke(set)) => RecoveryRevocationPolicy::Surgical {
-            revoked_devices: set.clone(),
-        },
-        Some(ExplicitRecoverMode::RevokeNone) | None => RecoveryRevocationPolicy::Surgical {
-            revoked_devices: BTreeSet::new(),
-        },
-    }
-}
-
 fn validate_pre_plan_gate(
     ctx: &CliContext,
     opts: &RecoverCliOptions,
     interactive: bool,
-) -> anyhow::Result<Option<ExplicitRecoverMode>> {
-    if opts.lock && opts.no_lock {
-        bail!("--lock and --no-lock cannot be combined");
-    }
-    if ctx.password_file.as_deref() == Some(Path::new("-")) {
-        bail!(
-            "cannot use --password-file - with 'hogman pen recover' because stdin is used for the 24-word recovery phrase; pass a 0600 file path instead"
-        );
-    }
-    let explicit_mode = parse_explicit_mode(opts)?;
-    if !interactive {
-        if explicit_mode.is_none() {
-            bail!(
-                "non-interactive (or --json / piped-stdout) recovery requires an explicit mode: pass --stolen, --revoke <pubkey>..., or --revoke-none"
-            );
-        }
-        if !opts.dry_run && !opts.yes {
-            bail!(
-                "non-interactive recovery requires --yes (or pass --dry-run to preview without signing)"
-            );
-        }
-    } else if opts.yes && explicit_mode.is_none() {
-        bail!("--yes requires an explicit mode (--stolen, --revoke <pubkey>..., or --revoke-none)");
-    }
-    if let Some(ref reg_url) = opts.registry {
-        crate::dev_guard::reject_prod_url_in_dev_client("registry", reg_url)?;
-    }
-    Ok(explicit_mode)
+) -> anyhow::Result<Option<RecoveryModeSpec>> {
+    validate_recovery_pre_plan_gate(&RecoveryGateInput {
+        stolen: opts.stolen,
+        revoke: &opts.revoke,
+        revoke_none: opts.revoke_none,
+        dry_run: opts.dry_run,
+        yes: opts.yes,
+        lock: opts.lock,
+        no_lock: opts.no_lock,
+        password_file_is_stdin: ctx.password_file.as_deref() == Some(Path::new("-")),
+        registry: opts.registry.as_ref(),
+        interactive,
+    })
 }
 
 fn format_risk_flag(flag: RecoveryDeviceRiskFlag) -> &'static str {
@@ -362,81 +306,6 @@ fn format_recovery_device_block(
     lines
 }
 
-fn is_owner_device_summary(
-    dev: &RecoveryDeviceSummary,
-    owner_handle: Option<&str>,
-    degraded_pubkey_only: bool,
-) -> bool {
-    if dev.is_local_device {
-        return true;
-    }
-    if degraded_pubkey_only {
-        return false;
-    }
-    let Some(expected) = owner_handle else {
-        return false;
-    };
-    dev.handle
-        .as_deref()
-        .and_then(|h| normalize_member_handle(h).ok())
-        .is_some_and(|h| h == expected)
-}
-
-fn resolve_owner_sort_handle(
-    plan: &RecoverRotateOwnerPlan,
-    all_devices: &[RecoveryDeviceSummary],
-) -> Option<String> {
-    if let Some(ref h) = plan.owner_inheritable_handle {
-        return Some(h.clone());
-    }
-    all_devices
-        .iter()
-        .find(|d| d.is_local_device)
-        .and_then(|d| d.handle.as_deref())
-        .and_then(|h| normalize_member_handle(h).ok())
-}
-
-fn sort_recovery_devices(
-    devices: &mut [RecoveryDeviceSummary],
-    owner_handle: Option<&str>,
-    degraded_pubkey_only: bool,
-) {
-    devices.sort_by(|a, b| {
-        let tier = |d: &RecoveryDeviceSummary| -> u8 {
-            if d.is_local_device {
-                0
-            } else if is_owner_device_summary(d, owner_handle, degraded_pubkey_only) {
-                1
-            } else {
-                2
-            }
-        };
-        tier(a)
-            .cmp(&tier(b))
-            .then_with(|| a.handle.cmp(&b.handle))
-            .then_with(|| a.device_name.cmp(&b.device_name))
-            .then_with(|| a.device_pubkey.as_bytes().cmp(b.device_pubkey.as_bytes()))
-    });
-}
-
-fn requires_flagged_revoke_prompt(dev: &RecoveryDeviceSummary, degraded_pubkey_only: bool) -> bool {
-    if degraded_pubkey_only {
-        return true;
-    }
-    if dev.is_local_device {
-        return false;
-    }
-    !dev.risk_flags.is_empty()
-}
-
-fn is_host_flagged_for_grant(
-    host: &RecoveryDeviceSummary,
-    is_blank_machine: bool,
-    degraded_pubkey_only: bool,
-) -> bool {
-    degraded_pubkey_only || is_blank_machine || !host.risk_flags.is_empty()
-}
-
 fn append_local_device_revoked_warning(
     lines: &mut Vec<String>,
     pen_slug: &str,
@@ -481,13 +350,6 @@ fn append_local_device_revoked_warning(
         "    4. ",
         "       ",
     ));
-}
-
-#[derive(Debug, Clone)]
-struct BlankEnrollPreview {
-    handle: Option<String>,
-    inherited_owner_handle: bool,
-    device_name: Option<String>,
 }
 
 fn format_recovery_preview_plan_detailed(
@@ -942,130 +804,10 @@ fn format_recovery_audit_summary_with_context(
     lines.join("\n")
 }
 
-fn resolve_blank_registry_url(ctx: &CliContext, opts: &RecoverCliOptions) -> anyhow::Result<Url> {
-    let url = match opts.registry.clone() {
-        Some(u) => u,
-        None => match ctx.config.registry_url.as_deref() {
-            Some(s) => Url::parse(s)?,
-            None => Url::parse(DEFAULT_REGISTRY_URL)?,
-        },
-    };
-    crate::dev_guard::reject_prod_url_in_dev_client("registry", &url)?;
-    Ok(url)
-}
-
-fn check_enrolled_registry_override(
-    opts: &RecoverCliOptions,
-    pinned_registry: &Url,
-    pen_slug: &str,
-) -> anyhow::Result<()> {
-    if let Some(ref reg_override) = opts.registry {
-        let a = reg_override.as_str().trim_end_matches('/');
-        let b = pinned_registry.as_str().trim_end_matches('/');
-        if a != b {
-            bail!(
-                "--registry '{}' does not match pinned registry '{}' for already-enrolled pen '{}'; omit --registry for enrolled recovery",
-                reg_override,
-                pinned_registry,
-                sanitize_cli_display(pen_slug)
-            );
-        }
-    }
-    Ok(())
-}
-
-async fn plan_recovery_for_cli(
-    ctx: &CliContext,
-    opts: &RecoverCliOptions,
-    phrase: &RecoveryPhrase,
-    initial_policy: RecoveryRevocationPolicy,
-) -> anyhow::Result<(RecoverRotateOwnerPlan, Option<crate::state::PenClientRecord>)> {
-    let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
-    let pk_recovery = phrase.derive_secrets().pk_recovery();
-
-    match opts.pen.as_deref() {
-        Some(pen_arg) => {
-            if let Ok(rec) = resolve_pen(&store, pen_arg).cloned() {
-                check_enrolled_registry_override(opts, &rec.registry_url, &rec.pen_slug)?;
-                let plan = Box::pin(plan_recover_rotate_owner_with_options(
-                    &store,
-                    &rec.pen_slug,
-                    phrase,
-                    initial_policy,
-                    opts.authority_log.as_deref(),
-                    opts.offline,
-                    ctx.allow_insecure_http,
-                    opts.clear_retired_handles,
-                ))
-                .await?;
-                Ok((plan, Some(rec)))
-            } else {
-                if opts.offline || opts.authority_log.is_some() {
-                    bail!(
-                        "pen '{}' not found in local state (blank-machine recovery requires online registry access without --offline or --authority-log)",
-                        sanitize_cli_display(pen_arg)
-                    );
-                }
-                let registry_url = resolve_blank_registry_url(ctx, opts)?;
-                let plan = Box::pin(plan_blank_machine_recovery(
-                    &store,
-                    registry_url,
-                    phrase,
-                    initial_policy,
-                    Some(pen_arg),
-                    ctx.allow_insecure_http,
-                    opts.clear_retired_handles,
-                ))
-                .await?;
-                Ok((plan, None))
-            }
-        }
-        None => {
-            let mut matches: Vec<crate::state::PenClientRecord> = store
-                .list_pens()
-                .into_iter()
-                .filter(|r| r.pk_recovery == pk_recovery)
-                .cloned()
-                .collect();
-            if matches.len() > 1 {
-                bail!(
-                    "multiple local pens match this 24-word recovery phrase; specify --pen <slug> explicitly"
-                );
-            }
-            if let Some(rec) = matches.pop() {
-                check_enrolled_registry_override(opts, &rec.registry_url, &rec.pen_slug)?;
-                let plan = Box::pin(plan_recover_rotate_owner_with_options(
-                    &store,
-                    &rec.pen_slug,
-                    phrase,
-                    initial_policy,
-                    opts.authority_log.as_deref(),
-                    opts.offline,
-                    ctx.allow_insecure_http,
-                    opts.clear_retired_handles,
-                ))
-                .await?;
-                Ok((plan, Some(rec)))
-            } else {
-                if opts.offline || opts.authority_log.is_some() {
-                    bail!(
-                        "no local pen matches this 24-word recovery phrase (blank-machine recovery requires online registry access without --offline or --authority-log)"
-                    );
-                }
-                let registry_url = resolve_blank_registry_url(ctx, opts)?;
-                let plan = Box::pin(plan_blank_machine_recovery(
-                    &store,
-                    registry_url,
-                    phrase,
-                    initial_policy,
-                    None,
-                    ctx.allow_insecure_http,
-                    opts.clear_retired_handles,
-                ))
-                .await?;
-                Ok((plan, None))
-            }
-        }
+fn default_registry_url_for_cli(ctx: &CliContext) -> anyhow::Result<Url> {
+    match ctx.config.registry_url.as_deref() {
+        Some(s) => Ok(Url::parse(s)?),
+        None => Ok(Url::parse(DEFAULT_REGISTRY_URL)?),
     }
 }
 
@@ -1129,11 +871,11 @@ async fn handle_staged_resume<IO: ApprovePromptIo>(
     ctx: &CliContext,
     opts: &RecoverCliOptions,
     phrase: &RecoveryPhrase,
-    plan: RecoverRotateOwnerPlan,
-    staged: StagedRecoveryState,
+    staged_session: StagedRecoverySession,
     interactive: bool,
     io: &mut IO,
 ) -> anyhow::Result<()> {
+    let StagedRecoverySession { plan, staged, .. } = staged_session;
     let safe_slug = sanitize_cli_display(&staged.pen_slug);
     if opts.dry_run {
         if ctx.json {
@@ -1214,66 +956,6 @@ async fn handle_staged_resume<IO: ApprovePromptIo>(
     emit_post_recovery_output(ctx, &out, opts.stolen, &[], io)
 }
 
-fn build_blank_enroll_preview(
-    ctx: &CliContext,
-    opts: &RecoverCliOptions,
-    plan: &RecoverRotateOwnerPlan,
-) -> Option<BlankEnrollPreview> {
-    if !plan.is_blank_machine {
-        return None;
-    }
-    let (handle, inherited_owner_handle) = match opts.handle.as_deref() {
-        Some(h) => (Some(h.to_owned()), false),
-        None => match plan.owner_inheritable_handle.as_deref() {
-            Some(owner_h) => (Some(owner_h.to_owned()), true),
-            None => (None, false),
-        },
-    };
-    let device_name = opts.device_name.clone().or_else(|| {
-        resolve_default_device_name_non_interactive(&propose_default_device_name_with_config(
-            &ctx.config,
-        ))
-        .ok()
-    });
-    Some(BlankEnrollPreview {
-        handle,
-        inherited_owner_handle,
-        device_name,
-    })
-}
-
-fn resolve_blank_enroll_non_interactive(
-    ctx: &CliContext,
-    opts: &RecoverCliOptions,
-    plan: &RecoverRotateOwnerPlan,
-) -> anyhow::Result<BlankMachineEnrollConfig> {
-    let handle = match opts.handle.as_deref() {
-        Some(raw) => Some(normalize_member_handle_for_write(raw)?),
-        None => {
-            if plan.owner_inheritable_handle.is_some() {
-                None
-            } else {
-                bail!(
-                    "cannot determine owner handle automatically (directory unavailable or owner device absent); pass --handle <HANDLE> for non-interactive blank-machine recovery"
-                );
-            }
-        }
-    };
-    let device_name = match opts.device_name.as_deref() {
-        Some(raw) => normalize_and_validate_device_name(raw)?,
-        None => resolve_default_device_name_non_interactive(
-            &propose_default_device_name_with_config(&ctx.config),
-        )?,
-    };
-    Ok(BlankMachineEnrollConfig {
-        handle,
-        device_name,
-        client_only: false,
-        pen_slug_override: plan.degraded_pubkey_only.then(|| opts.pen.clone()).flatten(),
-        pen_apex_override: ctx.config.apex.clone(),
-    })
-}
-
 fn resolve_blank_enroll_interactive<IO: ApprovePromptIo>(
     ctx: &CliContext,
     opts: &RecoverCliOptions,
@@ -1320,60 +1002,8 @@ fn resolve_blank_enroll_interactive<IO: ApprovePromptIo>(
     })
 }
 
-fn normalize_fingerprint_token(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase())
-        .collect()
-}
-
-fn parse_known_revoke_selection(
-    raw_line: &str,
-    all_devices: &[RecoveryDeviceSummary],
-) -> anyhow::Result<Vec<Ed25519PublicKey>> {
-    let trimmed = raw_line.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
-        return Ok(Vec::new());
-    }
-    let mut selected = Vec::new();
-    for token in trimmed
-        .split(|c: char| c == ',' || c.is_ascii_whitespace())
-        .filter(|s| !s.is_empty())
-    {
-        if let Ok(idx) = token.parse::<usize>()
-            && (1..=all_devices.len()).contains(&idx)
-        {
-            selected.push(all_devices[idx - 1].device_pubkey);
-            continue;
-        }
-        if let Ok(pk) = Ed25519PublicKey::from_hex(token)
-            && all_devices.iter().any(|d| d.device_pubkey == pk)
-        {
-            selected.push(pk);
-            continue;
-        }
-        let norm_tok = normalize_fingerprint_token(token);
-        let fp_matches: Vec<Ed25519PublicKey> = all_devices
-            .iter()
-            .filter(|d| normalize_fingerprint_token(&d.fingerprint) == norm_tok)
-            .map(|d| d.device_pubkey)
-            .collect();
-        if fp_matches.len() == 1 {
-            selected.push(fp_matches[0]);
-            continue;
-        }
-        bail!(
-            "unrecognized device selector '{}' (enter index 1-{}, fingerprint, 64-hex pubkey, or Enter for none)",
-            sanitize_cli_display(token),
-            all_devices.len()
-        );
-    }
-    Ok(selected)
-}
-
 enum InteractiveReviewResult {
     Proceed {
-        plan: Box<RecoverRotateOwnerPlan>,
         confirmed_surviving_hosts: BTreeSet<Ed25519PublicKey>,
         blank_enroll: Option<BlankMachineEnrollConfig>,
     },
@@ -1383,27 +1013,16 @@ enum InteractiveReviewResult {
 fn run_interactive_surgical_review<IO: ApprovePromptIo>(
     ctx: &CliContext,
     opts: &RecoverCliOptions,
-    plan: RecoverRotateOwnerPlan,
-    explicit_mode: Option<&ExplicitRecoverMode>,
+    session: &mut FreshRecoverySession,
+    explicit_mode: Option<&RecoveryModeSpec>,
     io: &mut IO,
 ) -> anyhow::Result<InteractiveReviewResult> {
-    let safe_slug = sanitize_cli_display(&plan.pen_slug);
-
-    // Combine all active devices (both revoked and kept under initial policy) for full visibility.
-    let mut all_devices: Vec<RecoveryDeviceSummary> = Vec::with_capacity(
-        plan.revoked_device_summaries.len() + plan.kept_device_summaries.len(),
-    );
-    all_devices.extend(plan.revoked_device_summaries.iter().cloned());
-    all_devices.extend(plan.kept_device_summaries.iter().cloned());
-    let owner_handle = resolve_owner_sort_handle(&plan, &all_devices);
-    sort_recovery_devices(
-        &mut all_devices,
-        owner_handle.as_deref(),
-        plan.degraded_pubkey_only,
-    );
+    let safe_slug = sanitize_cli_display(&session.plan().pen_slug);
+    let degraded = session.plan().degraded_pubkey_only;
+    let all_devices = session.sorted_active_devices();
 
     // Display full active device inventory (owner devices first, both clients AND hosts).
-    if plan.degraded_pubkey_only {
+    if degraded {
         io.write_prompt(&format!(
             "Active devices in pen '{safe_slug}' (DEGRADED PUBKEY-ONLY MODE — directory metadata unavailable; fingerprints only):\n"
         ))?;
@@ -1416,12 +1035,7 @@ fn run_interactive_surgical_review<IO: ApprovePromptIo>(
         io.write_prompt("  (none)\n")?;
     } else {
         for (idx, dev) in all_devices.iter().enumerate() {
-            for line in format_recovery_device_block(
-                dev,
-                Some(idx + 1),
-                plan.degraded_pubkey_only,
-                None,
-            ) {
+            for line in format_recovery_device_block(dev, Some(idx + 1), degraded, None) {
                 io.write_prompt(&format!("{line}\n"))?;
             }
         }
@@ -1429,24 +1043,18 @@ fn run_interactive_surgical_review<IO: ApprovePromptIo>(
 
     // Step A: Per-device revoke picker inside RotateOwner (covers ALL surviving devices, clients AND hosts).
     let mut revoked_set: BTreeSet<Ed25519PublicKey> = match explicit_mode {
-        Some(ExplicitRecoverMode::Revoke(pre)) => pre.clone(),
+        Some(RecoveryModeSpec::Revoke(pre)) => pre.clone(),
         _ => BTreeSet::new(),
     };
 
-    let flagged_devices: Vec<&RecoveryDeviceSummary> = all_devices
-        .iter()
-        .filter(|d| {
-            !revoked_set.contains(&d.device_pubkey)
-                && requires_flagged_revoke_prompt(d, plan.degraded_pubkey_only)
-        })
-        .collect();
+    let flagged_devices = session.flagged_devices_needing_review(&revoked_set);
     if !flagged_devices.is_empty() {
         io.write_prompt(
             "\nStep A — Review flagged devices (one explicit decision per device; default = REVOKE):\n",
         )?;
-        for dev in flagged_devices {
+        for dev in &flagged_devices {
             let role = if dev.is_host { "host" } else { "client" };
-            let name_part = format_device_name_label(dev, plan.degraded_pubkey_only);
+            let name_part = format_device_name_label(dev, degraded);
             let flags_str = dev
                 .risk_flags
                 .iter()
@@ -1483,10 +1091,9 @@ fn run_interactive_surgical_review<IO: ApprovePromptIo>(
     }
 
     // For unflagged known devices on enrolled machines, let owner choose any lost/dead device(s) to revoke.
-    let has_unflagged_known = !plan.degraded_pubkey_only
+    let has_unflagged_known = !degraded
         && all_devices.iter().any(|d| {
-            !revoked_set.contains(&d.device_pubkey)
-                && !requires_flagged_revoke_prompt(d, plan.degraded_pubkey_only)
+            !revoked_set.contains(&d.device_pubkey) && !requires_flagged_revoke_prompt(d, degraded)
         });
     if explicit_mode.is_none() && has_unflagged_known {
         io.write_prompt(
@@ -1502,23 +1109,18 @@ fn run_interactive_surgical_review<IO: ApprovePromptIo>(
     }
 
     // Degraded mode: keeping ANY device without directory names requires typing the exact pen slug (`@swinherd` #272)!
-    if plan.degraded_pubkey_only {
-        let surviving_count = all_devices
-            .iter()
-            .filter(|d| !revoked_set.contains(&d.device_pubkey))
-            .count();
-        if surviving_count > 0 {
-            io.write_prompt(&format!(
-                "\nWARNING (degraded pubkey-only mode): You chose to keep {surviving_count} unverified device(s) without directory names.\nType '{safe_slug}' to confirm keeping those fingerprint(s) [anything else cancels]: "
-            ))?;
-            let Some(raw) = io.read_line()? else {
-                io.write_output("Cancelled; no RotateOwner entry was signed or submitted.\n")?;
-                return Ok(InteractiveReviewResult::Cancelled);
-            };
-            if raw.trim() != plan.pen_slug {
-                io.write_output("Cancelled; no RotateOwner entry was signed or submitted.\n")?;
-                return Ok(InteractiveReviewResult::Cancelled);
-            }
+    let surviving_degraded_count = session.degraded_keep_count(&revoked_set);
+    if surviving_degraded_count > 0 {
+        io.write_prompt(&format!(
+            "\nWARNING (degraded pubkey-only mode): You chose to keep {surviving_degraded_count} unverified device(s) without directory names.\nType '{safe_slug}' to confirm keeping those fingerprint(s) [anything else cancels]: "
+        ))?;
+        let Some(raw) = io.read_line()? else {
+            io.write_output("Cancelled; no RotateOwner entry was signed or submitted.\n")?;
+            return Ok(InteractiveReviewResult::Cancelled);
+        };
+        if raw.trim() != session.plan().pen_slug {
+            io.write_output("Cancelled; no RotateOwner entry was signed or submitted.\n")?;
+            return Ok(InteractiveReviewResult::Cancelled);
         }
     }
 
@@ -1537,28 +1139,20 @@ fn run_interactive_surgical_review<IO: ApprovePromptIo>(
         }
     }
 
-    let plan = plan.with_policy(RecoveryRevocationPolicy::Surgical {
-        revoked_devices: revoked_set,
-    })?;
+    session.apply_revocations(revoked_set)?;
 
     // Step B: Separate Host Grant Re-Issuance confirmation (surviving hosts ONLY; `@swinherd` #245 + #270 §3).
-    let mut surviving_hosts = plan.surviving_hosts.clone();
-    sort_recovery_devices(
-        &mut surviving_hosts,
-        owner_handle.as_deref(),
-        plan.degraded_pubkey_only,
-    );
+    let surviving_hosts = session.surviving_hosts_sorted();
     let mut confirmed_surviving_hosts = BTreeSet::new();
     if !surviving_hosts.is_empty() {
-        let safe_slug = sanitize_cli_display(&plan.pen_slug);
+        let safe_slug = sanitize_cli_display(&session.plan().pen_slug);
         io.write_prompt(&format!(
             "\nStep B — Surviving host HTTPS CertGrant re-issuance (surviving hosts only):\n  Confirming a host re-issues a fresh CertGrant and preserves its directory shares.\n  Declining keeps the host in Layer-0 with NO CertGrant and strips its shares (re-enable later with `hogman issue-grant --pen {safe_slug} --server <host>`).\n",
         ))?;
         for host in &surviving_hosts {
-            let name_part = format_device_name_label(host, plan.degraded_pubkey_only);
-            let flagged =
-                is_host_flagged_for_grant(host, plan.is_blank_machine, plan.degraded_pubkey_only);
-            let shares_note = if !plan.degraded_pubkey_only && !host.had_active_shares.is_empty() {
+            let name_part = format_device_name_label(host, degraded);
+            let flagged = is_host_flagged_for_grant(host, session.plan().is_blank_machine, degraded);
+            let shares_note = if !degraded && !host.had_active_shares.is_empty() {
                 let s = host
                     .had_active_shares
                     .iter()
@@ -1607,14 +1201,13 @@ fn run_interactive_surgical_review<IO: ApprovePromptIo>(
     }
 
     // Step C: Blank-machine self-enrollment config (if not locally enrolled).
-    let blank_enroll = if plan.is_blank_machine {
-        Some(resolve_blank_enroll_interactive(ctx, opts, &plan, io)?)
+    let blank_enroll = if session.plan().is_blank_machine {
+        Some(resolve_blank_enroll_interactive(ctx, opts, session.plan(), io)?)
     } else {
         None
     };
 
     Ok(InteractiveReviewResult::Proceed {
-        plan: Box::new(plan),
         confirmed_surviving_hosts,
         blank_enroll,
     })
@@ -1705,48 +1298,55 @@ async fn run_recover_with_io_inner<IO: ApprovePromptIo>(
 ) -> anyhow::Result<()> {
     let interactive = io.is_foreground_tty() && !ctx.json;
     let explicit_mode = validate_pre_plan_gate(ctx, &opts, interactive)?;
-    let initial_policy = initial_policy_for_mode(explicit_mode.as_ref());
 
-    let (plan, existing_rec) =
-        Box::pin(plan_recovery_for_cli(ctx, &opts, phrase, initial_policy)).await?;
+    let ro_store = ClientStore::open_readonly(ctx.state_dir.clone())?;
+    let plan_req = RecoveryPlanRequest {
+        pen: opts.pen.as_deref(),
+        explicit_mode: explicit_mode.clone(),
+        registry_override: opts.registry.as_ref(),
+        default_registry_url: default_registry_url_for_cli(ctx)?,
+        authority_log: opts.authority_log.as_deref(),
+        offline: opts.offline,
+        allow_insecure_http: ctx.allow_insecure_http,
+        clear_retired_handles: opts.clear_retired_handles,
+    };
+    let mut session = match Box::pin(plan_recovery_session(&ro_store, &plan_req, phrase)).await? {
+        // Step D: Crash-resume detection on rerun (`@swinherd` #270 §2).
+        RecoverySession::StagedResume(staged_session) => {
+            return Box::pin(handle_staged_resume(
+                ctx,
+                &opts,
+                phrase,
+                *staged_session,
+                interactive,
+                io,
+            ))
+            .await;
+        }
+        RecoverySession::Fresh(fresh) => *fresh,
+    };
+    drop(ro_store);
 
-    // Step D: Crash-resume detection on rerun (`@swinherd` #270 §2).
-    if let Some(staged) = plan.staged_resume().cloned() {
-        return Box::pin(handle_staged_resume(
-            ctx,
-            &opts,
-            phrase,
-            plan,
-            staged,
-            interactive,
-            io,
-        ))
-        .await;
-    }
-
-    if !plan.is_blank_machine && (opts.handle.is_some() || opts.device_name.is_some()) {
+    if !session.plan().is_blank_machine && (opts.handle.is_some() || opts.device_name.is_some()) {
         bail!(
             "--handle and --device-name apply only to blank-machine recovery (pen '{}' is already enrolled locally)",
-            sanitize_cli_display(&plan.pen_slug)
+            sanitize_cli_display(&session.plan().pen_slug)
         );
     }
 
     // Dry-run preview path (strictly read-only; zero registry/store/keychain mutations).
     if opts.dry_run {
-        let mut confirmed_hosts = BTreeSet::new();
-        let mut skipped_flagged = Vec::new();
-        if !opts.stolen && !plan.is_blank_machine && !plan.degraded_pubkey_only {
-            for h in &plan.surviving_hosts {
-                if h.risk_flags.is_empty() {
-                    confirmed_hosts.insert(h.device_pubkey);
-                } else {
-                    skipped_flagged.push(h.clone());
-                }
-            }
-        } else if !opts.stolen {
-            skipped_flagged = plan.surviving_hosts.clone();
-        }
-        let blank_preview = build_blank_enroll_preview(ctx, &opts, &plan);
+        let host_part = session.partition_surviving_hosts_non_interactive(opts.stolen);
+        let default_dev_name = resolve_default_device_name_non_interactive(
+            &propose_default_device_name_with_config(&ctx.config),
+        )
+        .ok();
+        let blank_preview = session.blank_enroll_preview(
+            opts.handle.as_deref(),
+            opts.device_name.as_deref(),
+            default_dev_name,
+        );
+        let plan = session.plan();
         if ctx.json {
             let json_out = serde_json::to_string_pretty(&serde_json::json!({
                 "dry_run": true,
@@ -1766,8 +1366,8 @@ async fn run_recover_with_io_inner<IO: ApprovePromptIo>(
                 "kept_devices": plan.kept_devices.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
                 "kept_device_summaries": plan.kept_device_summaries,
                 "surviving_hosts": plan.surviving_hosts,
-                "confirmed_surviving_hosts": confirmed_hosts.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
-                "skipped_flagged_surviving_hosts": skipped_flagged.iter().map(|h| h.device_pubkey.to_hex()).collect::<Vec<_>>(),
+                "confirmed_surviving_hosts": host_part.confirmed_surviving_hosts.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
+                "skipped_flagged_surviving_hosts": host_part.skipped_flagged_hosts.iter().map(|h| h.device_pubkey.to_hex()).collect::<Vec<_>>(),
                 "blank_machine_enroll": blank_preview.as_ref().map(|b| serde_json::json!({
                     "handle": b.handle,
                     "inherited_owner_handle": b.inherited_owner_handle,
@@ -1788,9 +1388,9 @@ async fn run_recover_with_io_inner<IO: ApprovePromptIo>(
             io.write_output(&format!(
                 "{}\n\nDry run: no RotateOwner entry was signed, submitted, or persisted.\n",
                 format_recovery_preview_plan_detailed(
-                    &plan,
-                    &confirmed_hosts,
-                    &skipped_flagged,
+                    plan,
+                    &host_part.confirmed_surviving_hosts,
+                    &host_part.skipped_flagged_hosts,
                     blank_preview.as_ref(),
                 )
             ))?;
@@ -1798,79 +1398,58 @@ async fn run_recover_with_io_inner<IO: ApprovePromptIo>(
         return Ok(());
     }
 
-    let (final_plan, confirmed_surviving_hosts, skipped_flagged_hosts, blank_machine_enroll) =
+    let (confirmed_surviving_hosts, skipped_flagged_hosts, blank_machine_enroll) =
         if !interactive || opts.yes {
-            // Non-interactive (or `--yes`) fail-closed gate for blank machine & degraded mode!
-            let unverified_kept_count = plan
-                .kept_device_summaries
-                .iter()
-                .filter(|d| !d.is_local_device)
-                .count();
-            if (plan.is_blank_machine || plan.degraded_pubkey_only)
-                && explicit_mode != Some(ExplicitRecoverMode::Stolen)
-                && unverified_kept_count > 0
-            {
-                if plan.degraded_pubkey_only {
-                    bail!(
-                        "refusing non-interactive recovery keeping {unverified_kept_count} unverified device(s) in degraded pubkey-only mode (directory metadata unavailable); run in an interactive foreground terminal to review fingerprints, or pass --stolen --yes"
-                    );
-                }
-                bail!(
-                    "refusing non-interactive recovery keeping {unverified_kept_count} unverified pre-existing device(s) on a blank machine (no local baseline); run in an interactive foreground terminal to review each device, or pass --stolen --yes"
+            session.validate_non_interactive_keep_gate(explicit_mode.as_ref())?;
+            let host_part = session.partition_surviving_hosts_non_interactive(opts.stolen);
+            let blank_enroll = if session.plan().is_blank_machine {
+                let default_dev_name = resolve_default_device_name_non_interactive(
+                    &propose_default_device_name_with_config(&ctx.config),
                 );
-            }
-
-            // Enrolled machine non-TTY `--revoke` / `--revoke-none`: auto-confirm ONLY unflagged
-            // known surviving hosts; NEVER silently issue a grant to a flagged surviving host.
-            let mut confirmed = BTreeSet::new();
-            let mut skipped = Vec::new();
-            if !opts.stolen && !plan.is_blank_machine && !plan.degraded_pubkey_only {
-                for h in &plan.surviving_hosts {
-                    if h.risk_flags.is_empty() {
-                        confirmed.insert(h.device_pubkey);
-                    } else {
-                        skipped.push(h.clone());
-                    }
-                }
-            }
-
-            let blank_enroll = if plan.is_blank_machine {
-                Some(resolve_blank_enroll_non_interactive(ctx, &opts, &plan)?)
+                Some(session.resolve_blank_enroll_non_interactive(
+                    opts.handle.as_deref(),
+                    opts.device_name.as_deref(),
+                    default_dev_name,
+                    opts.pen.as_deref(),
+                    ctx.config.apex.clone(),
+                )?)
             } else {
                 None
             };
-
-            (plan, confirmed, skipped, blank_enroll)
+            (
+                host_part.confirmed_surviving_hosts,
+                host_part.skipped_flagged_hosts,
+                blank_enroll,
+            )
         } else if opts.stolen {
             // Interactive `--stolen` lockdown: single-flag full lockdown + blank enroll (if needed) + confirm.
-            let blank_enroll = if plan.is_blank_machine {
-                Some(resolve_blank_enroll_interactive(ctx, &opts, &plan, io)?)
+            let blank_enroll = if session.plan().is_blank_machine {
+                Some(resolve_blank_enroll_interactive(ctx, &opts, session.plan(), io)?)
             } else {
                 None
             };
             let confirmed = BTreeSet::new();
-            if !confirm_final_interactive_write(&plan, &confirmed, blank_enroll.as_ref(), io)? {
+            if !confirm_final_interactive_write(session.plan(), &confirmed, blank_enroll.as_ref(), io)? {
                 return Ok(());
             }
-            (plan, confirmed, Vec::new(), blank_enroll)
+            (confirmed, Vec::new(), blank_enroll)
         } else {
             // Interactive foreground TTY surgical review (Step A + Step B + Step C + final confirm).
-            match run_interactive_surgical_review(ctx, &opts, plan, explicit_mode.as_ref(), io)? {
+            match run_interactive_surgical_review(ctx, &opts, &mut session, explicit_mode.as_ref(), io)? {
                 InteractiveReviewResult::Cancelled => return Ok(()),
                 InteractiveReviewResult::Proceed {
-                    plan,
                     confirmed_surviving_hosts,
                     blank_enroll,
                 } => {
                     if !confirm_final_interactive_write(
-                        &plan,
+                        session.plan(),
                         &confirmed_surviving_hosts,
                         blank_enroll.as_ref(),
                         io,
                     )? {
                         return Ok(());
                     }
-                    (*plan, confirmed_surviving_hosts, Vec::new(), blank_enroll)
+                    (confirmed_surviving_hosts, Vec::new(), blank_enroll)
                 }
             }
         };
@@ -1878,13 +1457,13 @@ async fn run_recover_with_io_inner<IO: ApprovePromptIo>(
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let hot = open_hot_keychain(&ctx.state_dir)?;
     let owner = open_owner_vault(&ctx.state_dir)?;
-    let was_sealed = existing_rec.as_ref().is_some_and(|rec| {
-        rec.owner_vault_sealed
-            || owner
-                .inspect_owner_state(rec.group_id)
-                .is_ok_and(|info| info.custody == OwnerCustodyKind::PasswordSealed)
-    });
-    let should_seal = !opts.no_lock && (opts.lock || ctx.password_file.is_some() || was_sealed);
+    let should_seal = session.should_seal_recovered_vault(
+        &owner,
+        opts.lock,
+        opts.no_lock,
+        ctx.password_file.is_some(),
+    );
+    let final_plan = session.into_plan();
     let new_vault_password: Option<Zeroizing<String>> = if should_seal {
         if let Some(path) = ctx.password_file.as_deref() {
             let pw = crate::cli::terminal::read_password_from_file_or_stdin(path)?;

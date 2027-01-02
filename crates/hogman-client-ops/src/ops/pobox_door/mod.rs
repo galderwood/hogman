@@ -17,12 +17,14 @@
 //!   doors auto-close after one approval.
 
 mod approve;
+pub mod door_session;
 mod knock;
 pub mod workflow;
 
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Duration;
 
@@ -34,8 +36,9 @@ use hogman_dag::pobox::{
 };
 use hogman_dag::{
     AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519SecretKey, Ed25519Signature, GroupId,
-    HybridKemKeyPair, HybridKemPublicKey, compute_owner_ek_hash, derive_pen_transport_key,
-    validate_relay_url,
+    HybridKemKeyPair, HybridKemPublicKey, MAX_MEMBER_HANDLE_LEN, RESERVED_OWN_DEVICE_HANDLE,
+    compute_owner_ek_hash, derive_pen_transport_key, normalize_member_handle,
+    normalize_member_handle_for_write, validate_relay_url,
 };
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -76,6 +79,21 @@ pub const POBOX_MAX_ACK_BATCH: usize = 256;
 
 /// Default PO Box public door lifetime (1 hour).
 pub const DEFAULT_POBOX_DOOR_TTL_SECS: i64 = 3_600;
+
+/// Default lifetime for bare foreground auto-approve `hogman open` doors (15 minutes).
+pub const DEFAULT_AUTO_APPROVE_DOOR_TTL_SECS: i64 = 900;
+
+/// Hard maximum lifetime for foreground auto-approve `hogman open` doors (15 minutes).
+pub const MAX_AUTO_APPROVE_DOOR_TTL_SECS: i64 = 900;
+
+/// Default maximum cumulative approvals for foreground auto-approve `hogman open` doors.
+pub const DEFAULT_AUTO_APPROVE_MAX_DROPS: u8 = 10;
+
+/// Maximum invalid/corrupt drops tolerated before foreground auto-approve closes the door.
+pub const AUTO_APPROVE_INVALID_DROP_CEILING: usize = 50;
+
+/// Default polling interval for foreground auto-approve `hogman open` doors.
+pub const AUTO_APPROVE_POLL_INTERVAL: Duration = Duration::from_millis(1200);
 
 /// Default interactive wait duration for `hogman knock` approval polling (2 minutes).
 pub const DEFAULT_KNOCK_WAIT_DURATION: Duration = Duration::from_secs(120);
@@ -259,6 +277,155 @@ pub fn verify_typed_sas(expected_sas: &str, typed: &str) -> bool {
         return false;
     };
     bool::from(exp.ct_eq(&got))
+}
+
+/// Validates `--code` strictly up front (`123456` or `123-456`).
+pub fn validate_approve_code_format(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if parse_six_ascii_digits(trimmed).is_none() {
+        bail!("invalid verification code format; expected 6 digits (e.g. 123456 or 123-456)");
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Resolves a unique, write-valid handle for an auto-approved joiner (`D-132` / `T-54`).
+///
+/// Collisions against active member handles, `owner_handle`, `dir.retired_handles`, or reserved
+/// handles (`"own-device"`, `"owner"`) ALWAYS receive a fresh `-2`, `-3`, ... suffix (truncating
+/// `<base>` cleanly to keep total length `<= MAX_MEMBER_HANDLE_LEN`), so auto-approve NEVER
+/// overwrites an existing identity or restores a retired `member_id`.
+pub fn resolve_auto_approve_handle(
+    raw_handle: &str,
+    dir: &DirectorySnapshot,
+    owner_handle: &str,
+) -> anyhow::Result<String> {
+    if dir.handles_exhausted() {
+        bail!(
+            "cannot auto-approve new member in pen '{}': retired handles reached the 512-entry limit (handles_exhausted); resolve with `hogman pen recover --pen {} --clear-retired-handles`",
+            dir.pen_slug,
+            dir.pen_slug
+        );
+    }
+
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+    taken.insert(RESERVED_OWN_DEVICE_HANDLE.to_owned());
+    taken.insert("owner".to_owned());
+    if let Ok(oh) = normalize_member_handle(owner_handle) {
+        taken.insert(oh);
+    }
+    for profile in dir.members.values() {
+        if let Ok(h) = normalize_member_handle(&profile.handle) {
+            taken.insert(h);
+        }
+    }
+    for retired in dir.retired_handles.keys() {
+        if let Ok(h) = normalize_member_handle(retired) {
+            taken.insert(h);
+        }
+    }
+
+    let base = match normalize_member_handle(raw_handle) {
+        Ok(norm) if norm != RESERVED_OWN_DEVICE_HANDLE && norm != "owner" => norm,
+        _ => "member".to_owned(),
+    };
+
+    if !taken.contains(&base) && normalize_member_handle_for_write(&base).is_ok() {
+        return Ok(base);
+    }
+
+    const MAX_SUFFIX_ATTEMPTS: u32 = 10_000;
+    for n in 2..=MAX_SUFFIX_ATTEMPTS {
+        let suffix = format!("-{n}");
+        let max_base_len = MAX_MEMBER_HANDLE_LEN.saturating_sub(suffix.len());
+        if max_base_len == 0 {
+            break;
+        }
+        let truncated = &base[..base.len().min(max_base_len)];
+        let trimmed = truncated.trim_end_matches(['-', '_']);
+        let prefix = if trimmed.is_empty() {
+            // `base` passed `normalize_member_handle`, so byte 0 is guaranteed ASCII `[a-z0-9]`.
+            &base[..1]
+        } else {
+            trimmed
+        };
+        let candidate = format!("{prefix}{suffix}");
+        if !taken.contains(&candidate) && normalize_member_handle_for_write(&candidate).is_ok() {
+            return Ok(candidate);
+        }
+    }
+
+    bail!(
+        "could not allocate a unique handle for '{}'",
+        hogman_client_core::sanitize_cli_display(raw_handle)
+    )
+}
+
+/// Execution mode for opening a PO Box door (`D-132`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenDoorMode {
+    ForegroundAutoApprove,
+    ForegroundVerify,
+    ForegroundOwnDevice,
+    NonBlocking,
+}
+
+/// Resolved door-open mode, TTL, and drop cap validated before network I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenDoorModePolicy {
+    pub mode: OpenDoorMode,
+    pub ttl_secs: i64,
+    pub effective_max_drops: Option<u8>,
+}
+
+/// Validates `--verify` / `--own-device` mutual exclusion, enforces the 15-minute auto-approve
+/// TTL cap and default 10-drop cap, and computes the effective [`OpenDoorModePolicy`].
+pub fn resolve_open_door_policy(
+    verify: bool,
+    own_device: bool,
+    foreground_tty: bool,
+    duration: Option<&str>,
+    max_drops: Option<u8>,
+) -> anyhow::Result<OpenDoorModePolicy> {
+    if verify && own_device {
+        bail!("--verify and --own-device cannot be combined");
+    }
+    let mode = if !foreground_tty {
+        OpenDoorMode::NonBlocking
+    } else if own_device {
+        OpenDoorMode::ForegroundOwnDevice
+    } else if verify {
+        OpenDoorMode::ForegroundVerify
+    } else {
+        OpenDoorMode::ForegroundAutoApprove
+    };
+    let auto_approve = mode == OpenDoorMode::ForegroundAutoApprove;
+
+    let ttl_secs = if auto_approve {
+        let parsed = match duration {
+            Some(raw) => parse_pobox_door_ttl(Some(raw))?,
+            None => DEFAULT_AUTO_APPROVE_DOOR_TTL_SECS,
+        };
+        if parsed > MAX_AUTO_APPROVE_DOOR_TTL_SECS {
+            bail!(
+                "auto-approve doors are capped at 15m (got {}); use --verify for longer doors",
+                format_duration_brief(parsed)
+            );
+        }
+        parsed
+    } else {
+        parse_pobox_door_ttl(duration)?
+    };
+    let effective_max_drops = if auto_approve {
+        Some(max_drops.unwrap_or(DEFAULT_AUTO_APPROVE_MAX_DROPS))
+    } else {
+        max_drops
+    };
+
+    Ok(OpenDoorModePolicy {
+        mode,
+        ttl_secs,
+        effective_max_drops,
+    })
 }
 
 // ---------------------------------------------------------------------------

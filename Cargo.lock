@@ -1470,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-acme"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "blake3",
  "bytes",
@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-api-server"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1527,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-cli"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-client-core"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1612,7 +1612,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-client-ops"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-daemon"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1690,7 +1690,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-dag"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "aws-lc-rs",
  "bip39",
@@ -1712,14 +1712,14 @@ dependencies = [
 
 [[package]]
 name = "hogman-darwin-proc"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "hogman-hostd"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-net"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -1791,7 +1791,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-owner-keys"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -1807,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-send"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1832,7 +1832,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-test-support"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -1854,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-tui"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1883,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-win-proc"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "blake3",
  "hex",

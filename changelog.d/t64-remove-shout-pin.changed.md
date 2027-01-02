@@ -1,1 +1,0 @@
-- Removed the `--pin` shout option from `hogman msg --all`, CLI inbox/shout badges, and `hogman vt100` (compose modal toggle, `Ctrl-P` shortcut, and `[PIN]` banner); wire and local envelope decoding remain backwards-compatible for existing `pinned: true` shouts while new shouts always send `pinned = false`.

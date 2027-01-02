@@ -156,9 +156,30 @@ pub enum ScannedDropCommitOutcome {
     DirectoryAlreadyUpToDate,
 }
 
+/// Cryptographic/policy proof that a drop has satisfied its SAS requirement before commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitSasProof {
+    /// Constant-time verified 6-digit SAS code typed by the approver (required for `VerifyJoin`,
+    /// `OwnDevice`, `AddOwnBackfill`, and `--code` approvals).
+    TypedCode(String),
+    /// Passwordless `AutoApprove` door mode — strictly valid ONLY for `DoorKind::JoinPen` +
+    /// `DropClassification::JoinPending`.
+    AutoApproveJoinOnly,
+    /// Directory-only `JoinBackfill` recovery — strictly valid ONLY for
+    /// `DropClassification::JoinBackfill`.
+    JoinBackfillOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoorDropDecision {
-    Approve(CommitDropOptions),
+    /// Approves the scanned drop. For every drop kind requiring SAS (`JoinPending`,
+    /// `AddOwnPending`, `AddOwnBackfill`), `typed_sas` MUST contain the user-entered 6-digit
+    /// code; the core session verifies it in constant time BEFORE calling `unlock_owner` or
+    /// committing anything.
+    Approve {
+        typed_sas: Option<String>,
+        opts: CommitDropOptions,
+    },
     Decline,
     Skip,
     Stop,
@@ -294,7 +315,7 @@ fn classify_single_drop(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn classify_fetched_door_batch(
+pub(super) async fn classify_fetched_door_batch(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
     client: &RegistryClient,
@@ -504,22 +525,33 @@ where
                         None
                     };
 
-                    let (commit_role, commit_opts) = match tick_mode {
+                    let (commit_role, sas_proof, commit_opts) = match tick_mode {
                         DoorScanMode::AutoApprove => {
                             let dir = fresh_dir.as_ref().expect("synced for AutoApprove");
                             let owner_h = dir.members.get(&current_rec.device_pubkey).map(|m| m.handle.as_str()).unwrap_or("");
                             let handle = resolve_auto_approve_handle(&item.drop.knock.handle, dir, owner_h)?;
-                            (CodeScanRole::Owner, CommitDropOptions { handle_override: Some(handle), ..Default::default() })
+                            (
+                                CodeScanRole::Owner,
+                                CommitSasProof::AutoApproveJoinOnly,
+                                CommitDropOptions { handle_override: Some(handle), ..Default::default() },
+                            )
                         }
                         DoorScanMode::OwnDevice { .. } => {
                             if !matches!(item.classification, DropClassification::AddOwnPending { .. }) {
                                 continue;
                             }
                             match handler.decide(&item, is_owner_device)? {
-                                DoorDropDecision::Approve(opts) => (
-                                    if is_owner_device { CodeScanRole::Owner } else { CodeScanRole::Member },
-                                    opts,
-                                ),
+                                DoorDropDecision::Approve { typed_sas, opts } => {
+                                    let Some(code) = typed_sas.filter(|c| verify_typed_sas(&item.drop.sas, c)) else {
+                                        stop_exit = Some(DoorLoopExit::StoppedByCallback);
+                                        break;
+                                    };
+                                    (
+                                        if is_owner_device { CodeScanRole::Owner } else { CodeScanRole::Member },
+                                        CommitSasProof::TypedCode(code),
+                                        opts,
+                                    )
+                                }
                                 DoorDropDecision::Decline => {
                                     drops_to_ack.push(item.drop.drop_id);
                                     stop_exit = Some(DoorLoopExit::StoppedByCallback);
@@ -542,7 +574,18 @@ where
                                 continue;
                             }
                             match handler.decide(&item, true)? {
-                                DoorDropDecision::Approve(opts) => (CodeScanRole::Owner, opts),
+                                DoorDropDecision::Approve { typed_sas, opts } => {
+                                    let proof = if matches!(item.classification, DropClassification::JoinBackfill { .. }) {
+                                        CommitSasProof::JoinBackfillOnly
+                                    } else {
+                                        let Some(code) = typed_sas.filter(|c| verify_typed_sas(&item.drop.sas, c)) else {
+                                            skipped_drop_ids.insert(item.drop.drop_id);
+                                            continue;
+                                        };
+                                        CommitSasProof::TypedCode(code)
+                                    };
+                                    (CodeScanRole::Owner, proof, opts)
+                                }
                                 DoorDropDecision::Decline => { drops_to_ack.push(item.drop.drop_id); continue; }
                                 DoorDropDecision::Skip => { skipped_drop_ids.insert(item.drop.drop_id); continue; }
                                 DoorDropDecision::Stop => { stop_exit = Some(DoorLoopExit::StoppedByCallback); break; }
@@ -562,8 +605,8 @@ where
                         classification: item.classification,
                     };
                     let outcome = match commit_scanned_drop(
-                        store, hot, owner, client, &current_rec, commit_role, &matched, commit_opts,
-                        &mut unlock_owner,
+                        store, hot, owner, client, &current_rec, commit_role, &matched, sas_proof,
+                        commit_opts, &mut unlock_owner,
                     ).await {
                         Ok(o) => o,
                         Err(_) if is_backfill => continue,
@@ -677,17 +720,35 @@ where
     Ok(matched.remove(0))
 }
 
-/// Commits any scanned actionable drop with lazy owner unlock (dropping `sk_owner` immediately).
+/// Commits any scanned actionable drop after verifying `sas_proof` in constant time, with lazy
+/// owner unlock (never calling `unlock_owner` until SAS passes and dropping `sk_owner` immediately).
 #[allow(clippy::too_many_arguments)]
 pub async fn commit_scanned_drop<O, FUnlock>(
     store: &mut ClientStore, hot: &dyn HotKeychainStore, owner: &O, client: &RegistryClient,
-    rec: &PenClientRecord, role: CodeScanRole, matched: &MatchedCodeDrop, opts: CommitDropOptions,
-    mut unlock_owner: FUnlock,
+    rec: &PenClientRecord, role: CodeScanRole, matched: &MatchedCodeDrop,
+    sas_proof: CommitSasProof, opts: CommitDropOptions, mut unlock_owner: FUnlock,
 ) -> anyhow::Result<ScannedDropCommitOutcome>
 where
     O: OwnerKeyVaultStore,
     FUnlock: FnMut(&mut ClientStore, &O) -> anyhow::Result<Ed25519SecretKey>,
 {
+    match (&matched.classification, &sas_proof) {
+        (DropClassification::JoinBackfill { .. }, CommitSasProof::JoinBackfillOnly) => {}
+        (DropClassification::JoinPending { .. }, CommitSasProof::AutoApproveJoinOnly)
+            if matched.drop.door_kind == DoorKind::JoinPen => {}
+        (
+            DropClassification::JoinPending { .. }
+            | DropClassification::AddOwnPending { .. }
+            | DropClassification::AddOwnBackfill { .. },
+            CommitSasProof::TypedCode(code),
+        ) => {
+            if !verify_typed_sas(&matched.drop.sas, code) {
+                bail!("verification code mismatch");
+            }
+        }
+        _ => bail!("verification code mismatch or unsupported SAS proof for drop classification"),
+    }
+
     if role == CodeScanRole::Member && matches!(matched.classification, DropClassification::AddOwnPending { .. }) {
         let out = forward_device_add_to_owner(store, hot, client, &matched.sk_opener, &matched.drop, true).await?;
         return Ok(ScannedDropCommitOutcome::ForwardedToOwner(out));

@@ -22,9 +22,9 @@ use zeroize::Zeroizing;
 
 use crate::config::load_config;
 use crate::ops::pobox_door::door_session::{
-    CodeScanRole, CommitDropOptions, DoorDropDecision, DoorDropNotice, DoorPollLoopConfig,
-    DoorScanMode, DoorSessionEvent, DoorSessionHandler, MatchedCodeDrop, ScannedDoorItem,
-    ScannedDropCommitOutcome, commit_scanned_drop, run_foreground_door_session,
+    CodeScanRole, CommitDropOptions, CommitSasProof, DoorDropDecision, DoorDropNotice,
+    DoorPollLoopConfig, DoorScanMode, DoorSessionEvent, DoorSessionHandler, MatchedCodeDrop,
+    ScannedDoorItem, ScannedDropCommitOutcome, commit_scanned_drop, run_foreground_door_session,
     scan_doors_for_code_match, scan_single_door_batch,
 };
 use crate::ops::pobox_door::workflow::{
@@ -218,9 +218,9 @@ pub(super) enum PromptOutcome {
     Eof,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SasDecision {
-    Approve,
+    Approve(String),
     Decline,
     Skip,
     Mismatch,
@@ -244,7 +244,7 @@ fn prompt_sas_decision<IO: ApprovePromptIo>(
         return Ok(SasDecision::Decline);
     }
     if verify_typed_sas(expected_sas, trimmed) {
-        Ok(SasDecision::Approve)
+        Ok(SasDecision::Approve(trimmed.to_owned()))
     } else {
         Ok(SasDecision::Mismatch)
     }
@@ -605,10 +605,16 @@ fn prompt_scanned_drop_decision<IO: ApprovePromptIo>(
                 crate::tui::sanitize_single_line(&item.drop.knock.device_name),
             ))?;
             let outcome = prompt_typed_sas_outcome(io, &item.drop.sas, "Type the 6-digit verify code to backfill this device under the owner handle [anything else skips]: ")?;
-            Ok(match eval_prompt_step(io, outcome, "Verification code mismatch; skipping own-device directory backfill.\n")? {
-                StepAction::Proceed => DoorDropDecision::Approve(CommitDropOptions::default()),
-                StepAction::Skip => DoorDropDecision::Skip,
-                StepAction::Eof => DoorDropDecision::Stop,
+            Ok(match outcome {
+                PromptOutcome::Matched(code) => DoorDropDecision::Approve {
+                    typed_sas: Some(code),
+                    opts: CommitDropOptions::default(),
+                },
+                PromptOutcome::Mismatch => {
+                    io.write_prompt("Verification code mismatch; skipping own-device directory backfill.\n")?;
+                    DoorDropDecision::Skip
+                }
+                PromptOutcome::Eof => DoorDropDecision::Stop,
             })
         }
         DropClassification::AddOwnPending { .. } => {
@@ -622,7 +628,10 @@ fn prompt_scanned_drop_decision<IO: ApprovePromptIo>(
             };
             let fg_own = ctx == DropPromptCtx::ForegroundOwnDevice;
             match prompt_sas_decision(io, &item.drop.sas, prompt)? {
-                SasDecision::Approve => Ok(DoorDropDecision::Approve(CommitDropOptions::default())),
+                SasDecision::Approve(code) => Ok(DoorDropDecision::Approve {
+                    typed_sas: Some(code),
+                    opts: CommitDropOptions::default(),
+                }),
                 SasDecision::Decline => { io.write_prompt("Declined own-device request.\n")?; Ok(DoorDropDecision::Decline) }
                 SasDecision::Skip => {
                     io.write_prompt(if fg_own { "Canceled own-device pairing.\n" } else { "Skipped own-device request.\n" })?;
@@ -655,7 +664,10 @@ fn prompt_scanned_drop_decision<IO: ApprovePromptIo>(
                     StepAction::Eof => return Ok(DoorDropDecision::Stop),
                 }
             } else { None };
-            Ok(DoorDropDecision::Approve(CommitDropOptions { confirm_owner_handle, confirmed_restore_handle, ..Default::default() }))
+            Ok(DoorDropDecision::Approve {
+                typed_sas: None,
+                opts: CommitDropOptions { confirm_owner_handle, confirmed_restore_handle, ..Default::default() },
+            })
         }
         DropClassification::JoinPending { normalized_handle, is_owner_handle_collision, retired } => {
             write_sep(io, shown_any)?;
@@ -665,8 +677,8 @@ fn prompt_scanned_drop_decision<IO: ApprovePromptIo>(
                 let sh = crate::tui::sanitize_single_line(normalized_handle);
                 io.write_prompt(&format!("\nWARNING: This approval RESTORES @{sh}'s original identity (member_id {member_id_hex}): they will inherit all app accounts keyed to @{sh}.\n\n"))?;
             }
-            match prompt_sas_decision(io, &item.drop.sas, POBOX_TYPED_SAS_PROMPT)? {
-                SasDecision::Approve => {}
+            let typed_sas = match prompt_sas_decision(io, &item.drop.sas, POBOX_TYPED_SAS_PROMPT)? {
+                SasDecision::Approve(code) => code,
                 SasDecision::Decline => { io.write_prompt("Declined join request.\n")?; return Ok(DoorDropDecision::Decline); }
                 SasDecision::Skip => { io.write_prompt("Skipped join request.\n")?; return Ok(DoorDropDecision::Skip); }
                 SasDecision::Mismatch => {
@@ -674,7 +686,7 @@ fn prompt_scanned_drop_decision<IO: ApprovePromptIo>(
                     return Ok(DoorDropDecision::Skip);
                 }
                 SasDecision::Eof => return Ok(DoorDropDecision::Stop),
-            }
+            };
             let confirmed_restore_handle = if let RetiredHandleInspection::ActiveRestore { member_id_hex } = retired {
                 match prompt_restore_handle_confirm(io, normalized_handle, member_id_hex, false, false, false, false, true)? {
                     StepAction::Proceed => Some(normalized_handle.clone()),
@@ -689,7 +701,10 @@ fn prompt_scanned_drop_decision<IO: ApprovePromptIo>(
                     StepAction::Eof => return Ok(DoorDropDecision::Stop),
                 }
             } else { false };
-            Ok(DoorDropDecision::Approve(CommitDropOptions { confirm_owner_handle, confirmed_restore_handle, ..Default::default() }))
+            Ok(DoorDropDecision::Approve {
+                typed_sas: Some(typed_sas),
+                opts: CommitDropOptions { confirm_owner_handle, confirmed_restore_handle, ..Default::default() },
+            })
         }
         _ => Ok(DoorDropDecision::Skip),
     }
@@ -1444,21 +1459,6 @@ enum StepAction {
     Eof,
 }
 
-fn eval_prompt_step<IO: ApprovePromptIo>(
-    io: &mut IO,
-    outcome: PromptOutcome,
-    mismatch_msg: &str,
-) -> io::Result<StepAction> {
-    match outcome {
-        PromptOutcome::Matched(_) => Ok(StepAction::Proceed),
-        PromptOutcome::Mismatch => {
-            io.write_prompt(mismatch_msg)?;
-            Ok(StepAction::Skip)
-        }
-        PromptOutcome::Eof => Ok(StepAction::Eof),
-    }
-}
-
 fn warn_single_use_close_failed<IO: ApprovePromptIo>(
     io: &mut IO,
     verb: &str,
@@ -1680,8 +1680,13 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
         } else {
             CommitDropOptions::default()
         };
+        let sas_proof = if matches!(matched.classification, DropClassification::JoinBackfill { .. }) {
+            CommitSasProof::JoinBackfillOnly
+        } else {
+            CommitSasProof::TypedCode(target_code.clone())
+        };
         let outcome = commit_scanned_drop(
-            &mut store, &hot, &owner, &client, &rec, role, &matched, commit_opts,
+            &mut store, &hot, &owner, &client, &rec, role, &matched, sas_proof, commit_opts,
             |s, o| Ok(ensure_cached_owner_sk(&mut cached_sk_owner, s, o, rec.group_id, &rec.pen_slug, &pw_source)?.clone()),
         ).await?;
         return Ok(emit_committed_drop_output(io, &outcome, &matched.door_id, &rec.pen_slug, emit_style)?.0);
@@ -1726,20 +1731,26 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
             {
                 bail!("{block_err}");
             }
-            let commit_opts = match prompt_scanned_drop_decision(io, &item, role == CodeScanRole::Owner, prompt_ctx, &mut shown_any_prompt)? {
-                DoorDropDecision::Approve(opts) => opts,
+            let (typed_sas, commit_opts) = match prompt_scanned_drop_decision(io, &item, role == CodeScanRole::Owner, prompt_ctx, &mut shown_any_prompt)? {
+                DoorDropDecision::Approve { typed_sas, opts } => (typed_sas, opts),
                 DoorDropDecision::Decline => { ack_ids.push(item.drop.drop_id); continue; }
                 DoorDropDecision::Skip => continue,
                 DoorDropDecision::Stop => { hit_eof = true; break; }
             };
 
             let is_backfill = matches!(item.classification, DropClassification::AddOwnBackfill { .. } | DropClassification::JoinBackfill { .. });
+            let sas_proof = if matches!(item.classification, DropClassification::JoinBackfill { .. }) {
+                CommitSasProof::JoinBackfillOnly
+            } else {
+                let Some(code) = typed_sas else { continue; };
+                CommitSasProof::TypedCode(code)
+            };
             let matched = MatchedCodeDrop {
                 door_id, close_door_after: item.close_door_after, sk_opener: sk_opener.clone(),
                 drop: item.drop, classification: item.classification,
             };
             match commit_scanned_drop(
-                &mut store, &hot, &owner, &client, &rec, role, &matched, commit_opts,
+                &mut store, &hot, &owner, &client, &rec, role, &matched, sas_proof, commit_opts,
                 |s, o| Ok(ensure_cached_owner_sk(&mut cached_sk_owner, s, o, rec.group_id, &rec.pen_slug, &pw_source)?.clone()),
             ).await {
                 Ok(outcome) => {
@@ -2288,12 +2299,12 @@ mod tests {
         assert_eq!(
             prompt_sas_decision(&mut io_int(&["123-456\n"]), "123-456", POBOX_TYPED_SAS_PROMPT)
                 .unwrap(),
-            SasDecision::Approve
+            SasDecision::Approve("123-456".to_owned())
         );
         assert_eq!(
             prompt_sas_decision(&mut io_int(&["123456\n"]), "123-456", POBOX_TYPED_SAS_PROMPT)
                 .unwrap(),
-            SasDecision::Approve
+            SasDecision::Approve("123456".to_owned())
         );
         assert_eq!(
             prompt_sas_decision(&mut io_int(&["y\n"]), "123-456", POBOX_TYPED_SAS_PROMPT).unwrap(),

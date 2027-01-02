@@ -2637,3 +2637,623 @@ async fn phase2a_scan_doors_for_code_match_handles_match_miss_and_ambiguity() {
             .contains("on the specified door")
     );
 }
+
+#[tokio::test]
+async fn phase2a_door_session_enforces_sas_in_core_before_unlock_owner() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::door_session::{
+        CodeScanRole, CommitDropOptions, CommitSasProof, DoorDropDecision, DoorPollLoopConfig,
+        DoorScanMode, DoorSessionEvent, DoorSessionHandler, MatchedCodeDrop, ScannedDoorItem,
+        commit_scanned_drop, run_foreground_door_session, scan_single_door_batch,
+    };
+
+    struct WrongSasHandler {
+        typed_sas: Option<String>,
+        decided: usize,
+    }
+
+    impl DoorSessionHandler for WrongSasHandler {
+        fn on_event(&mut self, _event: DoorSessionEvent) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn decide(
+            &mut self,
+            _item: &ScannedDoorItem,
+            _is_owner_device: bool,
+        ) -> anyhow::Result<DoorDropDecision> {
+            self.decided += 1;
+            Ok(DoorDropDecision::Approve {
+                typed_sas: self.typed_sas.clone(),
+                opts: CommitDropOptions::default(),
+            })
+        }
+    }
+
+    let mut fx = setup_pen_fixture().await;
+    let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+    let rec = fx.owner_store.get_pen(&fx.group_id).unwrap().clone();
+
+    // 1. VerifyJoin: buggy handler returns Approve with wrong SAS, then Approve with None ->
+    //    core MUST refuse both, commit nothing, and NEVER call unlock_owner.
+    let join_door = open_pobox_door_with_client(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &fx.owner_vault,
+        &client,
+        &rec,
+        3600,
+        Some(10),
+        false,
+    )
+    .await
+    .unwrap();
+    let joiner_dir = TestDir::new("joiner-wrong-sas");
+    let mut joiner_store = ClientStore::open(joiner_dir.path().to_path_buf()).unwrap();
+    let joiner_hot = InMemoryHotKeychain::new();
+    let submitted = submit_pobox_knock(
+        &mut joiner_store,
+        &joiner_hot,
+        &client,
+        &join_door.door_key,
+        "mallory",
+        "mallory-phone",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let wrong_sas = if submitted.sas == "000-000" {
+        "111-111".to_owned()
+    } else {
+        "000-000".to_owned()
+    };
+
+    for bad_sas in [Some(wrong_sas.clone()), None] {
+        let unlock_calls = Arc::new(AtomicUsize::new(0));
+        let unlock_calls_c = Arc::clone(&unlock_calls);
+        let sk_owner_c = fx.sk_owner.clone();
+        let mut handler = WrongSasHandler {
+            typed_sas: bad_sas,
+            decided: 0,
+        };
+        let out = run_foreground_door_session(
+            &mut fx.owner_store,
+            &fx.owner_hot,
+            &fx.owner_vault,
+            &client,
+            &fx.sk_owner,
+            &join_door,
+            DoorScanMode::VerifyJoin,
+            DoorPollLoopConfig {
+                max_approvals: 1,
+                invalid_drop_ceiling: 10,
+                poll_interval: Duration::from_millis(10),
+                ttl: Duration::from_millis(40),
+            },
+            std::future::pending::<()>(),
+            &mut handler,
+            move |_, _| {
+                unlock_calls_c.fetch_add(1, Ordering::SeqCst);
+                Ok(sk_owner_c.clone())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(handler.decided, 1, "handler must be invoked once");
+        assert_eq!(out.completed_count, 0, "wrong/missing SAS must commit nothing");
+        assert_eq!(
+            unlock_calls.load(Ordering::SeqCst),
+            0,
+            "wrong/missing SAS must NEVER call unlock_owner"
+        );
+    }
+
+    // Direct `commit_scanned_drop` with wrong SAS must also fail closed BEFORE unlock_owner.
+    let scanned = scan_single_door_batch(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &client,
+        &rec,
+        &fx.sk_owner,
+        &join_door.door_id,
+        DoorScanMode::VerifyJoin,
+        None,
+        unix_now_secs(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(scanned.items.len(), 1);
+    let item = scanned.items[0].clone();
+    let matched = MatchedCodeDrop {
+        door_id: join_door.door_id,
+        close_door_after: false,
+        sk_opener: fx.sk_owner.clone(),
+        drop: item.drop,
+        classification: item.classification,
+    };
+    let unlock_calls = Arc::new(AtomicUsize::new(0));
+    let unlock_calls_c = Arc::clone(&unlock_calls);
+    let sk_owner_c = fx.sk_owner.clone();
+    let direct_err = commit_scanned_drop(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &fx.owner_vault,
+        &client,
+        &rec,
+        CodeScanRole::Owner,
+        &matched,
+        CommitSasProof::TypedCode(wrong_sas.clone()),
+        CommitDropOptions::default(),
+        move |_, _| {
+            unlock_calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(sk_owner_c.clone())
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        direct_err.to_string().contains("verification code mismatch"),
+        "expected mismatch error, got: {direct_err}"
+    );
+    assert_eq!(unlock_calls.load(Ordering::SeqCst), 0);
+
+    // 2. OwnDevice: buggy handler returning Approve with wrong SAS stops cleanly, commits
+    //    nothing, and NEVER calls unlock_owner.
+    close_pobox_door(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &client,
+        &fx.sk_owner,
+        &fx.group_id,
+        &join_door.door_id,
+    )
+    .await
+    .unwrap();
+    let member_sk = fx.sk_member.clone();
+    let own_door = open_pobox_door_with_client(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &fx.owner_vault,
+        &client,
+        &rec,
+        3600,
+        Some(1),
+        true,
+    )
+    .await
+    .unwrap();
+    let own_dir = TestDir::new("own-wrong-sas");
+    let mut own_store = ClientStore::open(own_dir.path().to_path_buf()).unwrap();
+    let own_hot = InMemoryHotKeychain::new();
+    let own_sub = submit_pobox_knock(
+        &mut own_store,
+        &own_hot,
+        &client,
+        &own_door.door_key,
+        RESERVED_OWN_DEVICE_HANDLE,
+        "owner-tablet",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let wrong_own_sas = if own_sub.sas == "000-000" {
+        "222-222".to_owned()
+    } else {
+        "000-000".to_owned()
+    };
+    let unlock_calls_own = Arc::new(AtomicUsize::new(0));
+    let unlock_calls_own_c = Arc::clone(&unlock_calls_own);
+    let sk_owner_c = fx.sk_owner.clone();
+    let mut own_handler = WrongSasHandler {
+        typed_sas: Some(wrong_own_sas),
+        decided: 0,
+    };
+    let own_out = run_foreground_door_session(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &fx.owner_vault,
+        &client,
+        &member_sk,
+        &own_door,
+        DoorScanMode::OwnDevice {
+            is_owner_device: true,
+            member_pk: member_sk.public_key(),
+        },
+        DoorPollLoopConfig {
+            max_approvals: 1,
+            invalid_drop_ceiling: 10,
+            poll_interval: Duration::from_millis(10),
+            ttl: Duration::from_secs(5),
+        },
+        std::future::pending::<()>(),
+        &mut own_handler,
+        move |_, _| {
+            unlock_calls_own_c.fetch_add(1, Ordering::SeqCst);
+            Ok(sk_owner_c.clone())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(own_handler.decided, 1);
+    assert_eq!(own_out.completed_count, 0);
+    assert_eq!(
+        own_out.exit,
+        super::door_session::DoorLoopExit::StoppedByCallback
+    );
+    assert_eq!(
+        unlock_calls_own.load(Ordering::SeqCst),
+        0,
+        "OwnDevice wrong SAS must NEVER call unlock_owner"
+    );
+    let latest_state = fx
+        .owner_store
+        .load_pen_authority_log(&fx.group_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        latest_state.active_devices().len(),
+        2,
+        "neither wrong-SAS drop may add a device beyond initial owner + member"
+    );
+}
+
+#[tokio::test]
+async fn phase2a_auto_approve_rejects_add_own_drop_non_join_door_and_revoked_device() {
+    use std::time::Duration;
+
+    use super::door_session::{
+        DoorDropDecision, DoorDropNotice, DoorPollLoopConfig, DoorScanMode, DoorSessionEvent,
+        DoorSessionHandler, ScannedDoorItem, classify_fetched_door_batch,
+        run_foreground_door_session,
+    };
+
+    struct NoopHandler;
+    impl DoorSessionHandler for NoopHandler {
+        fn on_event(&mut self, _event: DoorSessionEvent) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn decide(
+            &mut self,
+            _item: &ScannedDoorItem,
+            _is_owner_device: bool,
+        ) -> anyhow::Result<DoorDropDecision> {
+            Ok(DoorDropDecision::Stop)
+        }
+    }
+
+    let mut fx = setup_pen_fixture().await;
+    let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+    let rec = fx.owner_store.get_pen(&fx.group_id).unwrap().clone();
+
+    // D4: AutoApprove on an AddOwnDevice door MUST fail closed immediately.
+    let own_door = open_pobox_door_with_client(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &fx.owner_vault,
+        &client,
+        &rec,
+        3600,
+        Some(1),
+        true,
+    )
+    .await
+    .unwrap();
+    let mut noop = NoopHandler;
+    let d4_err = run_foreground_door_session(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &fx.owner_vault,
+        &client,
+        &fx.sk_owner,
+        &own_door,
+        DoorScanMode::AutoApprove,
+        DoorPollLoopConfig {
+            max_approvals: 1,
+            invalid_drop_ceiling: 10,
+            poll_interval: Duration::from_millis(10),
+            ttl: Duration::from_secs(5),
+        },
+        std::future::pending::<()>(),
+        &mut noop,
+        |_, _| Ok(fx.sk_owner.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        d4_err
+            .to_string()
+            .contains("refusing auto-approve loop for non-JoinPen door"),
+        "D4: expected non-JoinPen refusal, got: {d4_err}"
+    );
+
+    // Build a real verified JoinPen drop, then construct a synthetic AddOwnDevice drop for D3.
+    close_pobox_door(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &client,
+        &fx.sk_member,
+        &fx.group_id,
+        &own_door.door_id,
+    )
+    .await
+    .unwrap();
+    let join_door = open_pobox_door_with_client(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &fx.owner_vault,
+        &client,
+        &rec,
+        3600,
+        Some(10),
+        false,
+    )
+    .await
+    .unwrap();
+    let joiner_dir = TestDir::new("joiner-d3");
+    let mut joiner_store = ClientStore::open(joiner_dir.path().to_path_buf()).unwrap();
+    let joiner_hot = InMemoryHotKeychain::new();
+    let _ = submit_pobox_knock(
+        &mut joiner_store,
+        &joiner_hot,
+        &client,
+        &join_door.door_key,
+        "dave",
+        "dave-box",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let fetched = fetch_and_verify_door_drops(
+        &fx.owner_hot,
+        &client,
+        &fx.sk_owner,
+        &join_door.door_id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fetched.drops.len(), 1);
+    let mut add_own_drop = fetched.drops[0].clone();
+    add_own_drop.door_kind = DoorKind::AddOwnDevice;
+    let add_own_drop_id = add_own_drop.drop_id;
+
+    // D3: AutoApprove MUST NEVER approve AddOwnDevice drops; ack as invalid with 0 items.
+    let d3_batch = DoorDropsBatch {
+        door_kind: DoorKind::JoinPen,
+        drops: vec![add_own_drop],
+        invalid_drop_count: 0,
+        invalid_drop_ids: Vec::new(),
+        total_raw_drops: 1,
+        max_drops: 10,
+    };
+    let d3_scanned = classify_fetched_door_batch(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &client,
+        &rec,
+        &fx.sk_owner,
+        &join_door.door_id,
+        d3_batch,
+        DoorScanMode::AutoApprove,
+        None,
+        unix_now_secs(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        d3_scanned.items.is_empty(),
+        "D3: AutoApprove must never produce an actionable item for AddOwnDevice drop"
+    );
+    assert_eq!(d3_scanned.auto_ack_ids, vec![add_own_drop_id]);
+    assert_eq!(d3_scanned.invalid_count, 1);
+
+    // D5: AutoApprove MUST reject a revoked device knock as invalid + AlreadyRevoked notice.
+    let valid_drop = fetched.drops[0].clone();
+    let revoked_pk = valid_drop.knock.pk_device;
+    let approved = approve_pobox_join_drop(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &fx.owner_vault,
+        &client,
+        &fx.sk_owner,
+        &valid_drop,
+        true,
+        false,
+        None,
+        false,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(approved.approved_device_pubkey, revoked_pk);
+    let _ = crate::ops::kick_device(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &fx.owner_vault,
+        &rec.pen_slug,
+        &revoked_pk.to_hex(),
+        true,
+    )
+    .await
+    .unwrap();
+    // Clear the pre-kick epoch-1 directory blob on the minimal mock so hydration uses the
+    // epoch-2 inline directory from the RevokeDevice entry.
+    fx.mock.lock().unwrap().directory_cbor = None;
+
+    let mut revoked_drop = valid_drop;
+    revoked_drop.drop_id = [0x99; 32];
+    let d5_batch = DoorDropsBatch {
+        door_kind: DoorKind::JoinPen,
+        drops: vec![revoked_drop],
+        invalid_drop_count: 0,
+        invalid_drop_ids: Vec::new(),
+        total_raw_drops: 1,
+        max_drops: 10,
+    };
+    let d5_scanned = classify_fetched_door_batch(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &client,
+        &rec,
+        &fx.sk_owner,
+        &join_door.door_id,
+        d5_batch,
+        DoorScanMode::AutoApprove,
+        None,
+        unix_now_secs(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        d5_scanned.items.is_empty(),
+        "D5: AutoApprove must never approve a revoked device"
+    );
+    assert_eq!(d5_scanned.auto_ack_ids, vec![[0x99; 32]]);
+    assert_eq!(d5_scanned.invalid_count, 1);
+    assert!(
+        d5_scanned
+            .notices
+            .iter()
+            .any(|n| matches!(n, DoorDropNotice::AlreadyRevoked { .. })),
+        "D5: expected AlreadyRevoked notice, got: {:?}",
+        d5_scanned.notices
+    );
+}
+
+#[tokio::test]
+async fn phase2a_own_device_filters_join_pen_and_member_commit_guard_refuses_join() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::door_session::{
+        CodeScanRole, CommitDropOptions, CommitSasProof, DoorScanMode, MatchedCodeDrop,
+        classify_fetched_door_batch, commit_scanned_drop, scan_single_door_batch,
+    };
+
+    let mut fx = setup_pen_fixture().await;
+    let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+    let rec = fx.owner_store.get_pen(&fx.group_id).unwrap().clone();
+    let member_sk = fx.sk_member.clone();
+
+    let join_door = open_pobox_door_with_client(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &fx.owner_vault,
+        &client,
+        &rec,
+        3600,
+        Some(10),
+        false,
+    )
+    .await
+    .unwrap();
+    let joiner_dir = TestDir::new("joiner-d6-d11");
+    let mut joiner_store = ClientStore::open(joiner_dir.path().to_path_buf()).unwrap();
+    let joiner_hot = InMemoryHotKeychain::new();
+    let submitted = submit_pobox_knock(
+        &mut joiner_store,
+        &joiner_hot,
+        &client,
+        &join_door.door_key,
+        "eve",
+        "eve-laptop",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    // D6: OwnDevice mode MUST filter out JoinPen drops even if present in a fetched batch.
+    let fetched = fetch_and_verify_door_drops(
+        &fx.owner_hot,
+        &client,
+        &fx.sk_owner,
+        &join_door.door_id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fetched.drops.len(), 1);
+    assert_eq!(fetched.drops[0].door_kind, DoorKind::JoinPen);
+    let d6_scanned = classify_fetched_door_batch(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &client,
+        &rec,
+        &member_sk,
+        &join_door.door_id,
+        fetched,
+        DoorScanMode::OwnDevice {
+            is_owner_device: true,
+            member_pk: member_sk.public_key(),
+        },
+        None,
+        unix_now_secs(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        d6_scanned.items.is_empty(),
+        "D6: OwnDevice mode must filter out JoinPen drops"
+    );
+
+    // D11: `commit_scanned_drop` with CodeScanRole::Member and JoinPending MUST bail BEFORE
+    // calling `unlock_owner`, even with a valid matching SAS code.
+    let owner_scanned = scan_single_door_batch(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &client,
+        &rec,
+        &fx.sk_owner,
+        &join_door.door_id,
+        DoorScanMode::VerifyJoin,
+        None,
+        unix_now_secs(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(owner_scanned.items.len(), 1);
+    let item = owner_scanned.items[0].clone();
+    let matched = MatchedCodeDrop {
+        door_id: join_door.door_id,
+        close_door_after: false,
+        sk_opener: member_sk.clone(),
+        drop: item.drop,
+        classification: item.classification,
+    };
+    let unlock_calls = Arc::new(AtomicUsize::new(0));
+    let unlock_calls_c = Arc::clone(&unlock_calls);
+    let sk_owner_c = fx.sk_owner.clone();
+    let d11_err = commit_scanned_drop(
+        &mut fx.owner_store,
+        &fx.owner_hot,
+        &fx.owner_vault,
+        &client,
+        &rec,
+        CodeScanRole::Member,
+        &matched,
+        CommitSasProof::TypedCode(submitted.sas),
+        CommitDropOptions::default(),
+        move |_, _| {
+            unlock_calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(sk_owner_c.clone())
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        d11_err
+            .to_string()
+            .contains("unsupported drop classification for commit"),
+        "D11: expected Member role refusal, got: {d11_err}"
+    );
+    assert_eq!(
+        unlock_calls.load(Ordering::SeqCst),
+        0,
+        "D11: Member commit guard must fail BEFORE calling unlock_owner"
+    );
+}

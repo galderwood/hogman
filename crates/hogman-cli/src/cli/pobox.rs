@@ -32,15 +32,14 @@ use crate::daemon::{
     DaemonEvent, EventsConsumer, default_ipc_socket_path, subscribe_events_via_daemon_ipc,
 };
 use crate::ops::pobox::{
-    EnvelopeView, RecipientTarget, SendDirectOutcome, SendShoutOutcome, load_or_hydrate_directory,
+    EnvelopeView, SendDirectOutcome, SendShoutOutcome, load_or_hydrate_directory,
     lookup_local_envelope, parse_msg_id_hex, project_envelope_meta, query_local_envelopes,
-    send_direct_envelope, send_shout_envelope,
 };
 use crate::ops::pobox_door::sweep_expired_doors;
 use crate::ops::pobox_door::workflow::{PendingApprovalsSnapshot, inspect_pen_pending_approvals};
 use crate::ops::{
-    load_master_seed_readonly, load_or_unwrap_verified_pen_gmk, resolve_pen,
-    sync_authority_state_from_registry, unix_now_secs,
+    DirectSendTarget, load_master_seed_readonly, resolve_pen, resolve_pen_peer_selector,
+    send_direct_for_pen, send_shout_app_for_pen, sync_authority_state_from_registry, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
@@ -51,7 +50,6 @@ use crate::state::{
 
 use super::knock::{PromptOutcome, StdApproveIo, prompt_exact_token};
 use super::runtime::wait_for_shutdown_signal;
-use super::stream::resolve_stream_peer_arg;
 use super::style;
 use super::terminal::sanitize_cli_display;
 use super::{CliContext, note_implicit_pen};
@@ -116,6 +114,77 @@ pub fn format_send_shout_summary(pen_slug: &str, outcome: &SendShoutOutcome) -> 
     )
 }
 
+fn format_envelope_lines(
+    envelopes: &[EnvelopeView],
+    dir: Option<&DirectorySnapshot>,
+    skip_send_signaling: bool,
+    sanitize: impl Fn(&str) -> String,
+) -> (Vec<String>, Vec<String>) {
+    let mut human_lines = Vec::new();
+    let mut app_lines = Vec::new();
+    for env in envelopes {
+        if skip_send_signaling && env.app == SEND_SIGNALING_APP && env.lane == EnvelopeLane::Direct
+        {
+            continue;
+        }
+        let sender = env
+            .sender_handle
+            .as_deref()
+            .map(|h| format!("@{}", sanitize(h)))
+            .unwrap_or_else(|| sanitize(&resolve_sender_label(&env.sender_peer_id, dir)));
+        let when = style::format_unix_brief(env.sent_at_unix);
+        if env.app == POBOX_APP_DM && env.lane == EnvelopeLane::Direct {
+            let safe_body = env
+                .text
+                .as_deref()
+                .map(&sanitize)
+                .unwrap_or_else(|| format!("<binary {} bytes>", env.byte_len));
+            human_lines.push(format!("  [dm] {sender} ({when}): {safe_body}"));
+        } else if env.app == POBOX_APP_SHOUT && env.lane == EnvelopeLane::Shout {
+            let tag = env
+                .shout_seq
+                .map(|s| format!("[shout #{s}]"))
+                .unwrap_or_else(|| "[shout]".to_owned());
+            let safe_body = env
+                .text
+                .as_deref()
+                .map(&sanitize)
+                .unwrap_or_else(|| format!("<binary {} bytes>", env.byte_len));
+            human_lines.push(format!("  {tag} {sender} ({when}): {safe_body}"));
+        } else {
+            let safe_app = sanitize(&env.app);
+            let safe_id = sanitize(&env.msg_id);
+            let safe_sender_pk = sanitize(&env.sender_peer_id);
+            app_lines.push(format!(
+                "  [{safe_app} {safe_id} — {} bytes from {sender} ({when})]\n    hogman inbox read --sender {safe_sender_pk} {safe_id}",
+                env.byte_len
+            ));
+        }
+    }
+    (human_lines, app_lines)
+}
+
+fn push_inbox_section(
+    sections: &mut Vec<String>,
+    header: &str,
+    lines: Vec<String>,
+    footer: Option<String>,
+) {
+    if lines.is_empty() {
+        return;
+    }
+    let mut block = String::from(header);
+    for line in lines {
+        block.push('\n');
+        block.push_str(&line);
+    }
+    if let Some(f) = footer {
+        block.push('\n');
+        block.push_str(&f);
+    }
+    sections.push(block);
+}
+
 /// Renders inbox messages (`"dm"` / `"shout"`) and custom `--app` envelope metadata with every
 /// peer-controlled string passed exclusively through [`sanitize_cli_display`].
 ///
@@ -129,62 +198,15 @@ pub fn format_inbox_display(
     if envelopes.is_empty() {
         return format!("Inbox — {safe_pen} (empty)");
     }
-
-    let mut human_lines: Vec<String> = Vec::new();
-    let mut app_lines: Vec<String> = Vec::new();
-
-    for env in envelopes {
-        let sender = env
-            .sender_handle
-            .as_deref()
-            .map(|h| format!("@{}", sanitize_cli_display(h)))
-            .unwrap_or_else(|| resolve_sender_label(&env.sender_peer_id, dir));
-        let when = style::format_unix_brief(env.sent_at_unix);
-
-        if env.app == POBOX_APP_DM && env.lane == EnvelopeLane::Direct {
-            let safe_body = match env.text.as_deref() {
-                Some(t) => sanitize_cli_display(t),
-                None => format!("<binary {} bytes>", env.byte_len),
-            };
-            human_lines.push(format!("  [dm] {sender} ({when}): {safe_body}"));
-        } else if env.app == POBOX_APP_SHOUT && env.lane == EnvelopeLane::Shout {
-            let tag = match env.shout_seq {
-                Some(seq) => format!("[shout #{seq}]"),
-                None => "[shout]".to_owned(),
-            };
-            let safe_body = match env.text.as_deref() {
-                Some(t) => sanitize_cli_display(t),
-                None => format!("<binary {} bytes>", env.byte_len),
-            };
-            human_lines.push(format!("  {tag} {sender} ({when}): {safe_body}"));
-        } else {
-            let safe_app = sanitize_cli_display(&env.app);
-            let safe_id = sanitize_cli_display(&env.msg_id);
-            let safe_sender_pk = sanitize_cli_display(&env.sender_peer_id);
-            app_lines.push(format!(
-                "  [{safe_app} {safe_id} — {} bytes from {sender} ({when})]\n    hogman inbox read --sender {safe_sender_pk} {safe_id}",
-                env.byte_len
-            ));
-        }
-    }
-
-    let mut sections: Vec<String> = Vec::new();
+    let (human_lines, app_lines) = format_envelope_lines(envelopes, dir, false, sanitize_cli_display);
+    let mut sections = Vec::new();
     let mut main_section = format!("Inbox — {safe_pen}");
     for line in human_lines {
         main_section.push('\n');
         main_section.push_str(&line);
     }
     sections.push(main_section);
-
-    if !app_lines.is_empty() {
-        let mut block = String::from("App envelopes:");
-        for line in app_lines {
-            block.push('\n');
-            block.push_str(&line);
-        }
-        sections.push(block);
-    }
-
+    push_inbox_section(&mut sections, "App envelopes:", app_lines, None);
     sections.join("\n\n")
 }
 
@@ -405,19 +427,7 @@ pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Re
     }
 
     // Fail-closed local payload + namespace validation BEFORE opening network connections.
-    enum PreparedSend {
-        HandleDm {
-            recipient: String,
-            payload: Vec<u8>,
-        },
-        PeerEnvelope {
-            peer_selector: String,
-            app: String,
-            payload: Vec<u8>,
-        },
-    }
-
-    let prepared = match parsed {
+    let (target, app_ns, payload) = match parsed {
         ParsedMsgInvocation::BroadcastShout { .. } => unreachable!("handled above"),
         ParsedMsgInvocation::HandleDm { recipient, text } => {
             if text.len() > MAX_DIRECT_ENVELOPE_BYTES {
@@ -426,95 +436,49 @@ pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Re
                     text.len()
                 );
             }
-            PreparedSend::HandleDm {
-                recipient,
-                payload: text.into_bytes(),
-            }
+            (
+                DirectSendTarget::Handle(recipient),
+                POBOX_APP_DM.to_owned(),
+                text.into_bytes(),
+            )
         }
         ParsedMsgInvocation::PeerEnvelope { peer, app, source } => {
             let payload = load_payload_bytes(&source, MAX_DIRECT_ENVELOPE_BYTES)?;
             if app == POBOX_APP_DM && std::str::from_utf8(&payload).is_err() {
                 bail!("message text for app '{POBOX_APP_DM}' must be valid UTF-8 (pass --app <namespace> for binary payloads)");
             }
-            PreparedSend::PeerEnvelope {
-                peer_selector: peer,
-                app,
-                payload,
-            }
+            (DirectSendTarget::PeerSelector(peer), app, payload)
         }
     };
 
-    let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = open_hot_keychain(&ctx.state_dir)?;
+    let store = ClientStore::open(ctx.state_dir.clone())?;
     let resolved_pen = if reads_stdin {
         resolve_effective_pen_arg(&store, &ctx.config, cmd.pen.as_deref(), true)?
     } else {
         ctx.resolve_effective_pen_or_pick(&store, cmd.pen.as_deref(), true)?
     };
     note_implicit_pen(ctx, &resolved_pen);
-    let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
-    let now_unix = unix_now_secs();
-    if let Err(err) = sweep_expired_doors(&store, &keychain) {
-        tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before send");
-    }
-    let master_seed = load_master_seed_readonly(&keychain)?;
-    let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
-    let client = RegistryClient::for_state_dir(
-        store.root_dir(),
-        rec.registry_url.clone(),
-        ctx.allow_insecure_http,
-    )?;
-    let (state, _meta) =
-        sync_authority_state_from_registry(&mut store, &client, &sk_device, &rec.group_id).await?;
-    let _gmk =
-        load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state).await?;
-    let dir =
-        load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_device).await?;
+    drop(store);
 
-    let (display_recipient, app_sent, outcome) = match prepared {
-        PreparedSend::HandleDm { recipient, payload } => {
-            let out = send_direct_envelope(
-                &client,
-                &sk_device,
-                &state,
-                Some(&dir),
-                RecipientTarget::Handle(recipient.clone()),
-                POBOX_APP_DM,
-                payload,
-                now_unix,
-            )
-            .await?;
-            (recipient, POBOX_APP_DM.to_owned(), out)
-        }
-        PreparedSend::PeerEnvelope {
-            peer_selector,
-            app,
-            payload,
-        } => {
-            let resolved = resolve_stream_peer_arg(&state, Some(&dir), &peer_selector, false)?;
-            let out = send_direct_envelope(
-                &client,
-                &sk_device,
-                &state,
-                Some(&dir),
-                RecipientTarget::Device(resolved.peer_id),
-                &app,
-                payload,
-                now_unix,
-            )
-            .await?;
-            (resolved.peer_id.to_hex(), app, out)
-        }
-    };
+    let sent = send_direct_for_pen(
+        &ctx.state_dir,
+        &resolved_pen.pen,
+        target,
+        &app_ns,
+        payload,
+        ctx.allow_insecure_http,
+        false,
+    )
+    .await?;
 
     if ctx.json {
         let json = serde_json::json!({
-            "pen": rec.pen_slug,
-            "recipient": display_recipient,
-            "app": app_sent,
-            "target_devices": outcome.target_devices.len(),
-            "accepted": outcome.accepted_msg_ids.iter().map(hex::encode).collect::<Vec<_>>(),
-            "rejected": outcome.rejected.iter().map(|r| serde_json::json!({
+            "pen": sent.pen_slug,
+            "recipient": sent.recipient,
+            "app": sent.app,
+            "target_devices": sent.outcome.target_devices.len(),
+            "accepted": sent.outcome.accepted_msg_ids.iter().map(hex::encode).collect::<Vec<_>>(),
+            "rejected": sent.outcome.rejected.iter().map(|r| serde_json::json!({
                 "recipient_device_pubkey": r.recipient_device_pubkey.to_hex(),
                 "msg_id": hex::encode(r.msg_id),
                 "reason": r.reason,
@@ -522,7 +486,10 @@ pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Re
         });
         println!("{}", serde_json::to_string_pretty(&json)?);
     } else {
-        println!("{}", format_send_direct_summary(&display_recipient, &outcome));
+        println!(
+            "{}",
+            format_send_direct_summary(&sent.recipient, &sent.outcome)
+        );
     }
     Ok(())
 }
@@ -543,51 +510,33 @@ pub(super) async fn run_shout(
         );
     }
 
-    let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = open_hot_keychain(&ctx.state_dir)?;
+    let store = ClientStore::open(ctx.state_dir.clone())?;
     let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
-    let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
-    let now_unix = unix_now_secs();
-    if let Err(err) = sweep_expired_doors(&store, &keychain) {
-        tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before shout");
-    }
-    let master_seed = load_master_seed_readonly(&keychain)?;
-    let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
-    let client = RegistryClient::for_state_dir(
-        store.root_dir(),
-        rec.registry_url.clone(),
-        ctx.allow_insecure_http,
-    )?;
-    let (state, _meta) =
-        sync_authority_state_from_registry(&mut store, &client, &sk_device, &rec.group_id).await?;
-    let gmk =
-        load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state).await?;
+    drop(store);
 
-    let outcome = send_shout_envelope(
-        &client,
-        &sk_device,
-        &state,
-        &gmk,
+    let sent = send_shout_app_for_pen(
+        &ctx.state_dir,
+        &resolved_pen.pen,
         &app_ns,
         text.into_bytes(),
+        ctx.allow_insecure_http,
         false,
-        now_unix,
     )
     .await?;
 
     if ctx.json {
         let json = serde_json::json!({
-            "pen": rec.pen_slug,
-            "app": app_ns,
-            "msg_id": hex::encode(outcome.msg_id),
-            "gmk_epoch": outcome.gmk_epoch,
-            "pinned": outcome.pinned,
-            "seq": outcome.seq,
+            "pen": sent.pen_slug,
+            "app": sent.app,
+            "msg_id": hex::encode(sent.outcome.msg_id),
+            "gmk_epoch": sent.outcome.gmk_epoch,
+            "pinned": sent.outcome.pinned,
+            "seq": sent.outcome.seq,
         });
         println!("{}", serde_json::to_string_pretty(&json)?);
     } else {
-        println!("{}", format_send_shout_summary(&rec.pen_slug, &outcome));
+        println!("{}", format_send_shout_summary(&sent.pen_slug, &sent.outcome));
     }
     Ok(())
 }
@@ -762,49 +711,11 @@ pub(crate) fn format_unified_inbox_display(
 ) -> String {
     let safe_pen = crate::tui::sanitize_single_line(&report.pen);
 
-    let mut msg_lines: Vec<String> = Vec::new();
-    let mut app_lines: Vec<String> = Vec::new();
-    if show_msg {
-        for env in &report.messages {
-            // `hogman.send` signaling blobs are rendered cleanly under the Files section.
-            if env.app == SEND_SIGNALING_APP && env.lane == EnvelopeLane::Direct {
-                continue;
-            }
-            let sender = env
-                .sender_handle
-                .as_deref()
-                .map(|h| format!("@{}", crate::tui::sanitize_single_line(h)))
-                .unwrap_or_else(|| {
-                    crate::tui::sanitize_single_line(&resolve_sender_label(&env.sender_peer_id, dir))
-                });
-            let when = style::format_unix_brief(env.sent_at_unix);
-            if env.app == POBOX_APP_DM && env.lane == EnvelopeLane::Direct {
-                let safe_body = match env.text.as_deref() {
-                    Some(t) => crate::tui::sanitize_single_line(t),
-                    None => format!("<binary {} bytes>", env.byte_len),
-                };
-                msg_lines.push(format!("  [dm] {sender} ({when}): {safe_body}"));
-            } else if env.app == POBOX_APP_SHOUT && env.lane == EnvelopeLane::Shout {
-                let tag = match env.shout_seq {
-                    Some(seq) => format!("[shout #{seq}]"),
-                    None => "[shout]".to_owned(),
-                };
-                let safe_body = match env.text.as_deref() {
-                    Some(t) => crate::tui::sanitize_single_line(t),
-                    None => format!("<binary {} bytes>", env.byte_len),
-                };
-                msg_lines.push(format!("  {tag} {sender} ({when}): {safe_body}"));
-            } else {
-                let safe_app = crate::tui::sanitize_single_line(&env.app);
-                let safe_id = crate::tui::sanitize_single_line(&env.msg_id);
-                let safe_sender_pk = crate::tui::sanitize_single_line(&env.sender_peer_id);
-                app_lines.push(format!(
-                    "  [{safe_app} {safe_id} — {} bytes from {sender} ({when})]\n    hogman inbox read --sender {safe_sender_pk} {safe_id}",
-                    env.byte_len
-                ));
-            }
-        }
-    }
+    let (msg_lines, app_lines) = if show_msg {
+        format_envelope_lines(&report.messages, dir, true, crate::tui::sanitize_single_line)
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     let mut file_lines: Vec<String> = Vec::new();
     if show_file {
@@ -886,51 +797,21 @@ pub(crate) fn format_unified_inbox_display(
         return format!("Inbox — {safe_pen} (empty)");
     }
 
-    let mut sections: Vec<String> = Vec::new();
-    sections.push(format!("Inbox — {safe_pen}"));
-
-    if !msg_lines.is_empty() {
-        let mut block = String::from("Messages:");
-        for line in msg_lines {
-            block.push('\n');
-            block.push_str(&line);
-        }
-        sections.push(block);
-    }
-
-    if !file_lines.is_empty() {
-        let mut block = String::from("Files:");
-        for line in file_lines {
-            block.push('\n');
-            block.push_str(&line);
-        }
-        block.push_str(&format!(
-            "\n  Receive: hogman inbox receive --pen {safe_pen}"
-        ));
-        sections.push(block);
-    }
-
-    if !req_lines.is_empty() {
-        let mut block = String::from("Requests:");
-        for line in req_lines {
-            block.push('\n');
-            block.push_str(&line);
-        }
-        block.push_str(&format!(
-            "\n  Approve: hogman inbox approve --pen {safe_pen}"
-        ));
-        sections.push(block);
-    }
-
-    if !app_lines.is_empty() {
-        let mut block = String::from("App envelopes:");
-        for line in app_lines {
-            block.push('\n');
-            block.push_str(&line);
-        }
-        sections.push(block);
-    }
-
+    let mut sections: Vec<String> = vec![format!("Inbox — {safe_pen}")];
+    push_inbox_section(&mut sections, "Messages:", msg_lines, None);
+    push_inbox_section(
+        &mut sections,
+        "Files:",
+        file_lines,
+        Some(format!("  Receive: hogman inbox receive --pen {safe_pen}")),
+    );
+    push_inbox_section(
+        &mut sections,
+        "Requests:",
+        req_lines,
+        Some(format!("  Approve: hogman inbox approve --pen {safe_pen}")),
+    );
+    push_inbox_section(&mut sections, "App envelopes:", app_lines, None);
     sections.join("\n\n")
 }
 
@@ -1331,6 +1212,17 @@ fn emit_initial_watch_backlog<W: std::io::Write>(
     Ok(seen)
 }
 
+fn open_readonly_pen_for_cli(
+    ctx: &CliContext,
+    pen: Option<&str>,
+) -> anyhow::Result<(ClientStore, crate::state::PenClientRecord)> {
+    let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen, true)?;
+    note_implicit_pen(ctx, &resolved_pen);
+    let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
+    Ok((store, rec))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_live_daemon_event<W: std::io::Write>(
     state_dir: &Path,
@@ -1343,85 +1235,40 @@ fn handle_live_daemon_event<W: std::io::Write>(
     seen: &mut HashSet<(EnvelopeLane, String, String)>,
     writer: &mut W,
 ) -> anyhow::Result<bool> {
-    let want_gid_hex = group_id.to_hex();
-    if ev.group_id() != want_gid_hex {
+    if ev.group_id() != group_id.to_hex() {
         return Ok(true);
     }
-
-    match ev {
-        DaemonEvent::PenRevoked { .. } => Ok(false),
-        DaemonEvent::PoboxDirectReceived {
-            app,
-            msg_id,
-            sender_peer_id,
-            ..
-        } => {
+    let (lane, effective_app, sender_peer_id, msg_id) = match ev {
+        DaemonEvent::PenRevoked { .. } => return Ok(false),
+        DaemonEvent::PoboxDirectReceived { app, msg_id, sender_peer_id, .. } => {
             if shouts_only {
                 return Ok(true);
             }
-            if let Some(want_app) = app_filter
-                && app != want_app
-            {
-                return Ok(true);
-            }
-            let key = (EnvelopeLane::Direct, sender_peer_id.clone(), msg_id.clone());
-            if seen.contains(&key) {
-                return Ok(true);
-            }
-            let dir = ClientStore::open_readonly(state_dir.to_path_buf())
-                .ok()
-                .and_then(|s| s.get_pen(group_id).and_then(|r| r.directory.clone()));
-            if let Some(view) = lookup_local_envelope(
-                state_dir,
-                group_id,
-                pen_slug,
-                dir.as_ref(),
-                &sender_peer_id,
-                &msg_id,
-            )? {
-                seen.insert(key);
-                write_watch_item(writer, &view, json)?;
-            }
-            Ok(true)
+            (EnvelopeLane::Direct, app, sender_peer_id, msg_id)
         }
-        DaemonEvent::ShoutReceived {
-            app,
-            msg_id,
-            sender_peer_id,
-            ..
-        } => {
-            let effective_app = if app.is_empty() {
-                POBOX_APP_SHOUT
-            } else {
-                app.as_str()
-            };
-            if let Some(want_app) = app_filter
-                && effective_app != want_app
-            {
-                return Ok(true);
-            }
-            let key = (EnvelopeLane::Shout, sender_peer_id.clone(), msg_id.clone());
-            if seen.contains(&key) {
-                return Ok(true);
-            }
-            let dir = ClientStore::open_readonly(state_dir.to_path_buf())
-                .ok()
-                .and_then(|s| s.get_pen(group_id).and_then(|r| r.directory.clone()));
-            if let Some(view) = lookup_local_envelope(
-                state_dir,
-                group_id,
-                pen_slug,
-                dir.as_ref(),
-                &sender_peer_id,
-                &msg_id,
-            )? {
-                seen.insert(key);
-                write_watch_item(writer, &view, json)?;
-            }
-            Ok(true)
+        DaemonEvent::ShoutReceived { app, msg_id, sender_peer_id, .. } => {
+            let eff = if app.is_empty() { POBOX_APP_SHOUT.to_owned() } else { app };
+            (EnvelopeLane::Shout, eff, sender_peer_id, msg_id)
         }
-        _ => Ok(true),
+        _ => return Ok(true),
+    };
+    if app_filter.is_some_and(|want| effective_app != want) {
+        return Ok(true);
     }
+    let key = (lane, sender_peer_id.clone(), msg_id.clone());
+    if seen.contains(&key) {
+        return Ok(true);
+    }
+    let dir = ClientStore::open_readonly(state_dir.to_path_buf())
+        .ok()
+        .and_then(|s| s.get_pen(group_id).and_then(|r| r.directory.clone()));
+    if let Some(view) =
+        lookup_local_envelope(state_dir, group_id, pen_slug, dir.as_ref(), &sender_peer_id, &msg_id)?
+    {
+        seen.insert(key);
+        write_watch_item(writer, &view, json)?;
+    }
+    Ok(true)
 }
 
 /// Core testable runner for `hogman inbox --watch [--shouts] [--json] [--app <ns>] [--from-start | --since <cursor>]`.
@@ -1437,10 +1284,7 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
         validate_app_namespace(app)?;
     }
 
-    let store_ro = ClientStore::open_readonly(ctx.state_dir.clone())?;
-    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store_ro, args.pen.as_deref(), true)?;
-    note_implicit_pen(ctx, &resolved_pen);
-    let rec = resolve_pen(&store_ro, &resolved_pen.pen)?.clone();
+    let (_store_ro, rec) = open_readonly_pen_for_cli(ctx, args.pen.as_deref())?;
     if !matches!(rec.status, PenLifecycleStatus::Active) {
         bail!(
             "pen '{}' is not active",
@@ -1530,10 +1374,7 @@ pub(super) async fn run_inbox_shouts(
         validate_app_namespace(app)?;
     }
 
-    let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
-    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
-    note_implicit_pen(ctx, &resolved_pen);
-    let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
+    let (_store, rec) = open_readonly_pen_for_cli(ctx, pen.as_deref())?;
 
     let env_store = PoboxEnvelopeStore::new(&ctx.state_dir, rec.group_id);
     warn_legacy_pobox_migration_to_stderr(&env_store, unix_now_secs());
@@ -1619,7 +1460,7 @@ fn resolve_inbox_sender_arg(
                 sanitize_cli_display(trimmed),
             )
         })?;
-    let resolved = resolve_stream_peer_arg(&state, rec.directory.as_ref(), trimmed, false)?;
+    let resolved = resolve_pen_peer_selector(&state, rec.directory.as_ref(), trimmed, false)?;
     Ok(resolved.peer_id)
 }
 
@@ -1685,10 +1526,7 @@ pub(super) async fn run_inbox_read(
     let msg_id = parse_msg_id_hex(&msg_id_hex)?;
     let msg_id_lower = hex::encode(msg_id);
 
-    let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
-    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
-    note_implicit_pen(ctx, &resolved_pen);
-    let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
+    let (store, rec) = open_readonly_pen_for_cli(ctx, pen.as_deref())?;
     let sender_pk = resolve_inbox_sender_arg(&store, &rec, &sender_arg)?;
     let sender_lower = sender_pk.to_hex();
 
@@ -1759,10 +1597,7 @@ pub(super) async fn run_inbox_delete(
 ) -> anyhow::Result<()> {
     let msg_id = parse_msg_id_hex(&msg_id_hex)?;
 
-    let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
-    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
-    note_implicit_pen(ctx, &resolved_pen);
-    let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
+    let (store, rec) = open_readonly_pen_for_cli(ctx, pen.as_deref())?;
     let sender_pk = resolve_inbox_sender_arg(&store, &rec, &sender_arg)?;
 
     let env_store = PoboxEnvelopeStore::new(&ctx.state_dir, rec.group_id);

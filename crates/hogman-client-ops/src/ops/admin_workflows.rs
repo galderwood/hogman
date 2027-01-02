@@ -22,6 +22,7 @@ use crate::ops::pobox::{
     send_shout_envelope, sync_direct_inbox, sync_shouts, sync_shouts_with_options,
 };
 use crate::ops::pobox_door::sweep_expired_doors;
+use crate::ops::resolve::resolve_pen_peer_selector;
 use crate::ops::sync::{load_or_unwrap_verified_pen_gmk, sync_authority_state_from_registry};
 use crate::ops::{
     load_device_hybrid_kem, load_master_seed_readonly, resolve_pen, unix_now_secs,
@@ -265,20 +266,21 @@ struct PenPoboxCtx {
     now_unix: i64,
 }
 
-fn open_pen_pobox_ctx(
+async fn open_synced_pen_pobox(
     state_dir: &Path,
     pen_slug: &str,
     allow_insecure_http: bool,
     require_mutable: bool,
-) -> anyhow::Result<PenPoboxCtx> {
-    let store = ClientStore::open(state_dir.to_path_buf())?;
+    sweep_doors: bool,
+) -> anyhow::Result<(PenPoboxCtx, AuthorityState)> {
+    let mut store = ClientStore::open(state_dir.to_path_buf())?;
     let hot = open_hot_keychain(state_dir)?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     if require_mutable {
         check_pen_record_mutable(&rec).map_err(anyhow::Error::msg)?;
-        if let Err(err) = sweep_expired_doors(&store, &hot) {
-            tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors");
-        }
+    }
+    if sweep_doors && let Err(err) = sweep_expired_doors(&store, &hot) {
+        tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors");
     }
     let master_seed = load_master_seed_readonly(&hot)?;
     let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
@@ -287,23 +289,139 @@ fn open_pen_pobox_ctx(
         rec.registry_url.clone(),
         allow_insecure_http,
     )?;
-    Ok(PenPoboxCtx {
-        store,
-        hot,
-        rec,
-        sk_device,
-        client,
-        now_unix: unix_now_secs(),
-    })
+    let (state, _) =
+        sync_authority_state_from_registry(&mut store, &client, &sk_device, &rec.group_id).await?;
+    if require_mutable {
+        check_authority_state_mutable(&rec.pen_slug, &state).map_err(anyhow::Error::msg)?;
+    }
+    Ok((
+        PenPoboxCtx {
+            store,
+            hot,
+            rec,
+            sk_device,
+            client,
+            now_unix: unix_now_secs(),
+        },
+        state,
+    ))
 }
 
-/// Outcome of sending a DM via [`send_dm_for_pen`].
+/// Target for [`send_direct_for_pen`].
+#[derive(Debug, Clone)]
+pub enum DirectSendTarget {
+    Handle(String),
+    PeerSelector(String),
+    Device(Ed25519PublicKey),
+}
+
+/// Outcome of sending a direct PO Box envelope via [`send_direct_for_pen`] or [`send_dm_for_pen`].
 #[derive(Debug, Clone)]
 pub struct SendDmForPenOutcome {
     pub pen_slug: String,
     pub recipient: String,
+    pub app: String,
     pub outcome: SendDirectOutcome,
     pub sent_echo_error: Option<String>,
+}
+
+pub type SendDirectForPenOutcome = SendDmForPenOutcome;
+
+#[allow(clippy::too_many_arguments)]
+async fn send_direct_for_pen_inner(
+    state_dir: &Path,
+    pen_slug: &str,
+    target: DirectSendTarget,
+    app: &str,
+    payload: Vec<u8>,
+    allow_insecure_http: bool,
+    persist_sent_echo: bool,
+    require_mutable: bool,
+) -> anyhow::Result<SendDirectForPenOutcome> {
+    let (mut ctx, state) =
+        open_synced_pen_pobox(state_dir, pen_slug, allow_insecure_http, require_mutable, true)
+            .await?;
+    let _gmk = load_or_unwrap_verified_pen_gmk(
+        &mut ctx.store,
+        &ctx.hot,
+        &ctx.client,
+        &ctx.sk_device,
+        &state,
+    )
+    .await?;
+    let dir = load_or_hydrate_directory(
+        &ctx.store,
+        &ctx.hot,
+        &state,
+        Some(&ctx.client),
+        &ctx.sk_device,
+    )
+    .await?;
+
+    let (recipient, recipient_target) = match target {
+        DirectSendTarget::Handle(h) => (h.clone(), RecipientTarget::Handle(h)),
+        DirectSendTarget::PeerSelector(sel) => {
+            let resolved = resolve_pen_peer_selector(&state, Some(&dir.snapshot), &sel, false)?;
+            (resolved.peer_id.to_hex(), RecipientTarget::Device(resolved.peer_id))
+        }
+        DirectSendTarget::Device(pk) => (pk.to_hex(), RecipientTarget::Device(pk)),
+    };
+
+    let sent_body = persist_sent_echo
+        .then(|| String::from_utf8(payload.clone()).ok())
+        .flatten();
+    let outcome = send_direct_envelope(
+        &ctx.client,
+        &ctx.sk_device,
+        &state,
+        Some(&dir.snapshot),
+        recipient_target,
+        app,
+        payload,
+        ctx.now_unix,
+    )
+    .await?;
+
+    let mut sent_echo_error = None;
+    let accepted = outcome.accepted_msg_ids.len();
+    if let Some(body_text) = sent_body
+        && accepted > 0
+        && let Some(first_msg_id) = outcome.accepted_msg_ids.first()
+        && let Err(err) = PoboxEnvelopeStore::for_store(&ctx.store, ctx.rec.group_id).append_sent(
+            SentEnvelopeMeta {
+                msg_id_hex: hex::encode(first_msg_id),
+                app: app.to_owned(),
+                recipient: recipient.clone(),
+                sent_at_unix: ctx.now_unix,
+                body_text,
+                delivered_devices: accepted,
+            },
+        )
+    {
+        sent_echo_error = Some(err.to_string());
+    }
+
+    Ok(SendDirectForPenOutcome {
+        pen_slug: ctx.rec.pen_slug,
+        recipient,
+        app: app.to_owned(),
+        outcome,
+        sent_echo_error,
+    })
+}
+
+/// Seals and sends a direct PO Box envelope (`app` namespace, `Handle` / `PeerSelector` / `Device`
+/// target) in `pen_slug`.
+pub async fn send_direct_for_pen(
+    state_dir: &Path,
+    pen_slug: &str,
+    target: DirectSendTarget,
+    app: &str,
+    payload: Vec<u8>,
+    allow_insecure_http: bool,
+    persist_sent_echo: bool,
+) -> anyhow::Result<SendDirectForPenOutcome> {
+    send_direct_for_pen_inner(state_dir, pen_slug, target, app, payload, allow_insecure_http, persist_sent_echo, false).await
 }
 
 /// Seals and sends a Direct Message (`app = "dm"`) to `recipient_handle` in `pen_slug`.
@@ -322,77 +440,74 @@ pub async fn send_dm_for_pen(
     if body_text.trim().is_empty() {
         bail!("Message cannot be empty");
     }
-    let mut ctx = open_pen_pobox_ctx(state_dir, pen_slug, allow_insecure_http, true)?;
-    let (state, _) = sync_authority_state_from_registry(
-        &mut ctx.store,
-        &ctx.client,
-        &ctx.sk_device,
-        &ctx.rec.group_id,
-    )
-    .await?;
-    check_authority_state_mutable(&ctx.rec.pen_slug, &state).map_err(anyhow::Error::msg)?;
-    let _gmk = load_or_unwrap_verified_pen_gmk(
-        &mut ctx.store,
-        &ctx.hot,
-        &ctx.client,
-        &ctx.sk_device,
-        &state,
-    )
-    .await?;
-    let dir = load_or_hydrate_directory(
-        &ctx.store,
-        &ctx.hot,
-        &state,
-        Some(&ctx.client),
-        &ctx.sk_device,
-    )
-    .await?;
-
-    let sent_body = body_text.clone();
-    let outcome = send_direct_envelope(
-        &ctx.client,
-        &ctx.sk_device,
-        &state,
-        Some(&dir.snapshot),
-        RecipientTarget::Handle(recipient.clone()),
-        POBOX_APP_DM,
-        body_text.into_bytes(),
-        ctx.now_unix,
-    )
-    .await?;
-
-    let mut sent_echo_error = None;
-    let accepted = outcome.accepted_msg_ids.len();
-    if persist_sent_echo
-        && accepted > 0
-        && let Some(first_msg_id) = outcome.accepted_msg_ids.first()
-        && let Err(err) = PoboxEnvelopeStore::for_store(&ctx.store, ctx.rec.group_id).append_sent(
-            SentEnvelopeMeta {
-                msg_id_hex: hex::encode(first_msg_id),
-                app: POBOX_APP_DM.to_owned(),
-                recipient: recipient.clone(),
-                sent_at_unix: ctx.now_unix,
-                body_text: sent_body,
-                delivered_devices: accepted,
-            },
-        )
-    {
-        sent_echo_error = Some(err.to_string());
-    }
-
-    Ok(SendDmForPenOutcome {
-        pen_slug: ctx.rec.pen_slug,
-        recipient,
-        outcome,
-        sent_echo_error,
-    })
+    send_direct_for_pen_inner(state_dir, pen_slug, DirectSendTarget::Handle(recipient), POBOX_APP_DM, body_text.into_bytes(), allow_insecure_http, persist_sent_echo, true).await
 }
 
-/// Outcome of posting a `#pen` shout via [`send_shout_for_pen`].
+/// Outcome of posting a `#pen` shout via [`send_shout_for_pen`] or [`send_shout_app_for_pen`].
 #[derive(Debug, Clone)]
 pub struct SendShoutForPenOutcome {
     pub pen_slug: String,
+    pub app: String,
     pub outcome: SendShoutOutcome,
+}
+
+async fn send_shout_for_pen_inner(
+    state_dir: &Path,
+    pen_slug: &str,
+    app: &str,
+    payload: Vec<u8>,
+    allow_insecure_http: bool,
+    sync_shouts_after: bool,
+    require_mutable: bool,
+) -> anyhow::Result<SendShoutForPenOutcome> {
+    let (mut ctx, state) =
+        open_synced_pen_pobox(state_dir, pen_slug, allow_insecure_http, require_mutable, true)
+            .await?;
+    let gmk = load_or_unwrap_verified_pen_gmk(
+        &mut ctx.store,
+        &ctx.hot,
+        &ctx.client,
+        &ctx.sk_device,
+        &state,
+    )
+    .await?;
+    let outcome = send_shout_envelope(
+        &ctx.client,
+        &ctx.sk_device,
+        &state,
+        &gmk,
+        app,
+        payload,
+        false,
+        ctx.now_unix,
+    )
+    .await?;
+    if sync_shouts_after
+        && let Err(err) = sync_shouts(&ctx.client, &ctx.store, &state, &gmk, &ctx.sk_device, ctx.now_unix).await
+    {
+        tracing::warn!(
+            pen = %ctx.rec.pen_slug,
+            %err,
+            "failed syncing shouts back into local inbox immediately after posting shout"
+        );
+    }
+    Ok(SendShoutForPenOutcome {
+        pen_slug: ctx.rec.pen_slug,
+        app: app.to_owned(),
+        outcome,
+    })
+}
+
+/// Seals and sends a broadcast `#pen` envelope under custom `app` namespace.
+pub async fn send_shout_app_for_pen(
+    state_dir: &Path,
+    pen_slug: &str,
+    app: &str,
+    payload: Vec<u8>,
+    allow_insecure_http: bool,
+    sync_shouts_after: bool,
+) -> anyhow::Result<SendShoutForPenOutcome> {
+    send_shout_for_pen_inner(state_dir, pen_slug, app, payload, allow_insecure_http, sync_shouts_after, false).await
 }
 
 /// Seals and sends a `#pen` shout (`app = "shout"`).
@@ -406,58 +521,7 @@ pub async fn send_shout_for_pen(
     if body_text.trim().is_empty() {
         bail!("Shout text cannot be empty");
     }
-    let mut ctx = open_pen_pobox_ctx(state_dir, pen_slug, allow_insecure_http, true)?;
-    let (state, _) = sync_authority_state_from_registry(
-        &mut ctx.store,
-        &ctx.client,
-        &ctx.sk_device,
-        &ctx.rec.group_id,
-    )
-    .await?;
-    check_authority_state_mutable(&ctx.rec.pen_slug, &state).map_err(anyhow::Error::msg)?;
-    let gmk = load_or_unwrap_verified_pen_gmk(
-        &mut ctx.store,
-        &ctx.hot,
-        &ctx.client,
-        &ctx.sk_device,
-        &state,
-    )
-    .await?;
-
-    let outcome = send_shout_envelope(
-        &ctx.client,
-        &ctx.sk_device,
-        &state,
-        &gmk,
-        POBOX_APP_SHOUT,
-        body_text.into_bytes(),
-        false,
-        ctx.now_unix,
-    )
-    .await?;
-
-    if sync_shouts_after
-        && let Err(err) = sync_shouts(
-            &ctx.client,
-            &ctx.store,
-            &state,
-            &gmk,
-            &ctx.sk_device,
-            ctx.now_unix,
-        )
-        .await
-    {
-        tracing::warn!(
-            pen = %ctx.rec.pen_slug,
-            %err,
-            "failed syncing shouts back into local inbox immediately after posting shout"
-        );
-    }
-
-    Ok(SendShoutForPenOutcome {
-        pen_slug: ctx.rec.pen_slug,
-        outcome,
-    })
+    send_shout_for_pen_inner(state_dir, pen_slug, POBOX_APP_SHOUT, body_text.into_bytes(), allow_insecure_http, sync_shouts_after, true).await
 }
 
 /// Structured result of syncing a pen's direct inbox and `#pen` shouts.
@@ -553,14 +617,8 @@ pub async fn sync_pen_inbox(
     pen_slug: &str,
     allow_insecure_http: bool,
 ) -> anyhow::Result<PenInboxSyncOutcome> {
-    let mut ctx = open_pen_pobox_ctx(state_dir, pen_slug, allow_insecure_http, false)?;
-    let (state, _) = sync_authority_state_from_registry(
-        &mut ctx.store,
-        &ctx.client,
-        &ctx.sk_device,
-        &ctx.rec.group_id,
-    )
-    .await?;
+    let (mut ctx, state) =
+        open_synced_pen_pobox(state_dir, pen_slug, allow_insecure_http, false, false).await?;
     Ok(sync_pen_inbox_envelopes(
         &mut ctx.store,
         &ctx.hot,

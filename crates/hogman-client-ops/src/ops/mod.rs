@@ -2,10 +2,15 @@
 //! operations shared between the `hogman` CLI, `DaemonRuntime`, and `hogman vt100`.
 
 mod admin_workflows;
+pub mod admission {
+    pub use hogman_client_core::signup_client::*;
+}
 mod cert_grants;
 mod cert_status;
 mod directory;
 mod membership;
+mod owner_vault_ops;
+mod pen_genesis;
 mod pen_lifecycle;
 mod pen_wipe;
 pub mod pobox;
@@ -14,6 +19,7 @@ mod recovery;
 mod resolve;
 mod server;
 mod share_resolve;
+mod status;
 mod sync;
 mod sync_reconstruct;
 
@@ -39,9 +45,10 @@ use crate::state::{
 };
 
 pub use admin_workflows::{
-    OwnerVaultUnlockError, PenInboxSyncOutcome, SendDmForPenOutcome, SendShoutForPenOutcome,
-    check_authority_state_mutable, check_pen_record_mutable, kick_device_for_pen,
-    kick_member_for_pen, send_dm_for_pen, send_shout_for_pen, sync_pen_inbox,
+    DirectSendTarget, OwnerVaultUnlockError, PenInboxSyncOutcome, SendDirectForPenOutcome,
+    SendDmForPenOutcome, SendShoutForPenOutcome, check_authority_state_mutable,
+    check_pen_record_mutable, kick_device_for_pen, kick_member_for_pen, send_direct_for_pen,
+    send_dm_for_pen, send_shout_app_for_pen, send_shout_for_pen, sync_pen_inbox,
     sync_pen_inbox_envelopes, unlock_owner_vault_into_cache,
 };
 pub use cert_grants::{
@@ -67,8 +74,22 @@ pub use directory::{
 pub use hogman_client_core::dev_guard::DEFAULT_ACME_NS1_URL;
 pub use hogman_client_core::share_query::default_shares_file_path;
 pub use membership::{
-    KickDeviceOutcome, PreparedKickState, format_device_fingerprint, kick_device, kick_devices,
-    kick_devices_checked, prepare_kick_state_with_owner_info,
+    KickDeviceOutcome, KickResolution, KickRiskAssessment, KickTargetSpec, PreparedKickState,
+    format_device_fingerprint, is_owner_handle_candidate, kick_device, kick_devices,
+    kick_devices_checked, narrow_kick_candidates, parse_kick_target,
+    prepare_kick_state_with_owner_info, resolve_kick_target,
+};
+pub use owner_vault_ops::{
+    KeyLockOutcome, KeyPasswdOutcome, UnlockedSealedTarget, collect_owner_vault_gids,
+    commit_rotated_vault_passwords, lock_pens_with_password,
+    rotate_vault_passwords_with_passwords, unlock_all_sealed_targets,
+    unlock_pen_to_plaintext_file_with_password,
+};
+pub use pen_genesis::{
+    GenesisKeyDraft, PenAdmissionInput, PenGenesisParams, PreparedPenGenesis, PublishedPenGenesis,
+    RegisterLocalPenOutcome, commit_local_pen_genesis, issue_founding_host_grant,
+    lifecycle_status_label, prepare_pen_genesis, publish_pen_genesis_to_registry,
+    register_local_pen, validate_genesis_relays,
 };
 pub use pen_lifecycle::ensure_not_pen_owner_for_leave;
 pub use server::device_name_matches_query;
@@ -93,9 +114,10 @@ pub use recovery::{
     sign_rotate_recovery_freshness,
 };
 pub use resolve::{
-    PenTarget, ResolveDeviceOpts, ResolvedDeviceCandidate, ResolvedDeviceMatch,
+    PenTarget, ResolveDeviceOpts, ResolvedDeviceCandidate, ResolvedDeviceMatch, ResolvedPenPeer,
     active_devices_for_handle, parse_pen_target, resolve_host_device_selector,
-    resolve_single_device, resolve_target_devices,
+    resolve_pen_peer_selector, resolve_single_device, resolve_target_devices,
+    verify_pen_active_and_load_state,
 };
 pub use server::{
     ServerDeviceCandidate, ServerDisableOutcome, ServerEnableOutcome, ServerTargetResolution,
@@ -109,6 +131,12 @@ pub use share_resolve::{
     resolve_connect_target_with_tofu, resolve_effective_connect_services,
     resolve_effective_pen_shares, resolve_effective_stream_services, update_share_host_pin,
     update_stream_host_pin,
+};
+pub use status::{
+    DeviceStatusSummary, LocalStatusSnapshot, MemberStatusSummary, PenStatusSnapshot,
+    PendingNoticeStatusSummary, RetiredHandleStatusSummary, ShareStatusSummary,
+    build_local_status_snapshot, build_pen_status_snapshot, check_local_owner_readonly,
+    collect_pen_shares_readonly, resolve_pen_owner_info,
 };
 pub use sync::{
     FetchedActivePenSync, FetchedPenSync, NEWER_FORMAT_UPGRADE_MSG, NewMemberDeviceNotice,

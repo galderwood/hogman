@@ -40,9 +40,6 @@ use anyhow::bail;
 use tracing::warn;
 
 use crate::config::{HogmanConfig, ResolvedPenArg, load_config};
-use crate::ops::{
-    load_or_init_master_seed, parse_and_validate_relays, store_device_hybrid_kem, store_pen_gmk,
-};
 
 pub use admission::{
     CanceledSubscription, DEFAULT_SIGNUP_URL, OWNER_CANCEL_SUB_DOMAIN, admit_pen_via_signup,

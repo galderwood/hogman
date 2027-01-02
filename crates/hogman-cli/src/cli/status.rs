@@ -6,22 +6,20 @@
 //!   material in either human output or `--json`.
 //! - Sanitizes all display names via `sanitize_device_name_for_render` and `sanitize_cli_display`.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
 
-use hogman_dag::names::ShareLabel;
-use hogman_dag::{
-    AuthorityState, Ed25519PublicKey, HostShareKind, LogOp, format_device_name_for_render,
-    sanitize_device_name_for_render,
-};
-
 use crate::config::HogmanConfig;
-use crate::state::{
-    ClientStore, OwnerKeyVaultStore, PenClientRecord, PenLifecycleStatus, PendingNotice,
-    open_hot_keychain, open_owner_vault_readonly,
+pub(crate) use crate::ops::{
+    check_local_owner_readonly, collect_pen_shares_readonly, resolve_pen_owner_info,
 };
+pub use crate::ops::{
+    DeviceStatusSummary as DeviceStatusView, MemberStatusSummary as MemberStatusView,
+    PenStatusSnapshot as PenStatusView, PendingNoticeStatusSummary as PendingNoticeStatusView,
+    ShareStatusSummary as ShareStatusView,
+};
+use crate::state::{ClientStore, open_hot_keychain};
 
 use super::CliContext;
 use super::terminal::sanitize_cli_display;
@@ -43,716 +41,6 @@ pub struct StatusReport {
     pub pens: Vec<PenStatusView>,
 }
 
-/// Summary view of one joined pen in [`StatusReport`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PenStatusView {
-    pub pen_slug: String,
-    pub pen_apex: String,
-    pub group_id: String,
-    pub this_peer_id: String,
-    pub this_handle: Option<String>,
-    pub this_member_id: Option<String>,
-    pub this_is_host: bool,
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub delete_seq: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub delete_at_unix: Option<i64>,
-    pub is_owner: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_key_custody: Option<String>,
-    pub owner_handle: Option<String>,
-    pub owner_peer_id: Option<String>,
-    pub head_seq: u64,
-    pub owner_epoch: u64,
-    pub gmk_epoch: u64,
-    pub dir_seq: u64,
-    pub directory_etag: String,
-    pub member_ids_active: bool,
-    pub handles_exhausted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handles_exhausted_at_unix: Option<i64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub retired_handles: Vec<RetiredHandleStatusView>,
-    pub members_can_host: bool,
-    pub members: Vec<MemberStatusView>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub shares: Vec<ShareStatusView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream_service_count: Option<usize>,
-    pub pending_notices: Vec<PendingNoticeStatusView>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub orphaned_share_slugs: Vec<String>,
-    #[serde(skip_serializing_if = "is_zero_usize")]
-    pub self_revokes_since_gmk_rotation: usize,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub staged_recovery_keys: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub errors: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-}
-
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
-
-/// Safe read-only projection of a persisted [`PendingNotice`] for `hogman status` (`#4665` §2):
-/// exposes ONLY notice kind, sanitized display handle/device name, and short fingerprint
-/// (`XXXX-XXXX`), NEVER full 64-hex keys or secret material.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PendingNoticeStatusView {
-    pub kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub handle: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub device_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub short_fingerprint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub overflow_count: Option<u64>,
-}
-
-/// Safe read-only projection of one share in [`PenStatusView`] (`#6101`):
-/// strictly excludes `grant_id` and 64-hex `host_pubkey`, and emits `url: Some("https://<fqdn>/")`
-/// only for Web/Folder shares (`None` for Game shares; Stream shares excluded).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ShareStatusView {
-    pub share_slug: String,
-    pub fqdn: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    pub display_name: String,
-    pub kind: &'static str,
-    pub host_device_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_handle: Option<String>,
-    pub hosted_by_this_device: bool,
-    pub grant_active: bool,
-}
-
-/// Retired handle entry exposed in [`PenStatusView`] (`hogman status --json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RetiredHandleStatusView {
-    pub handle: String,
-    pub member_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_restore_expires_at_unix: Option<i64>,
-}
-
-/// Member-grouped device summary in [`PenStatusView`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MemberStatusView {
-    pub handle: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member_id: Option<String>,
-    pub devices: Vec<DeviceStatusView>,
-}
-
-/// Individual active device view in [`MemberStatusView`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DeviceStatusView {
-    pub device_name: String,
-    pub fingerprint: String,
-    pub peer_id: String,
-    pub role: &'static str,
-    pub is_host: bool,
-    pub is_this_device: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub share_count: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream_service_count: Option<usize>,
-}
-
-fn sanitize_render(raw: &str) -> String {
-    sanitize_cli_display(&sanitize_device_name_for_render(raw))
-}
-
-fn sanitize_device_render(raw: &str, pk: &Ed25519PublicKey) -> String {
-    sanitize_cli_display(&format_device_name_for_render(raw, pk))
-}
-
-fn short_device_fingerprint(pk: &Ed25519PublicKey) -> String {
-    let hex_str = pk.to_hex().to_ascii_uppercase();
-    format!("{}-{}", &hex_str[0..4], &hex_str[4..8])
-}
-
-pub(crate) fn check_local_owner_readonly(
-    state_dir: &Path,
-    group_id: hogman_dag::GroupId,
-    active_pk_owner: &Ed25519PublicKey,
-) -> Result<bool, String> {
-    let vault = open_owner_vault_readonly(state_dir);
-    let info = vault
-        .inspect_owner_state(group_id)
-        .map_err(|err| sanitize_cli_display(&err.to_string()))?;
-    info.matches_active_owner(active_pk_owner)
-}
-
-/// Derives `(owner_handle, owner_peer_id)` strictly from local read-only verified
-/// Layer-0 authority state and decrypted directory snapshot (never guesses after an unowned
-/// `RotateOwner`).
-pub(crate) fn resolve_pen_owner_info(
-    auth_state: Option<&AuthorityState>,
-    rec: &PenClientRecord,
-    effective_pk_owner: &Ed25519PublicKey,
-    is_owner: bool,
-) -> (Option<String>, Option<String>) {
-    let dir = rec.directory.as_ref();
-    let owner_device_pk: Option<Ed25519PublicKey> = if is_owner {
-        Some(rec.device_pubkey)
-    } else if auth_state.is_some_and(|st| st.active_devices().contains_key(effective_pk_owner))
-        || dir.is_some_and(|d| d.members.contains_key(effective_pk_owner))
-    {
-        Some(*effective_pk_owner)
-    } else if let Some(st) = auth_state
-        && st.owner_epoch() == 1
-        && let Some(entry) = st.entry(1)
-        && let LogOp::Genesis(ref g) = entry.body.op
-        && st.active_devices().contains_key(&g.initial_device_pubkey)
-    {
-        Some(g.initial_device_pubkey)
-    } else {
-        None
-    };
-
-    let owner_handle = owner_device_pk.and_then(|pk| {
-        dir.and_then(|d| d.members.get(&pk))
-            .map(|p| sanitize_render(&p.handle))
-    });
-    let owner_peer_id = owner_device_pk.map(|pk| pk.to_hex());
-    (owner_handle, owner_peer_id)
-}
-
-fn count_server_shares_local(rec: &PenClientRecord, host_pk: &Ed25519PublicKey) -> usize {
-    let mut keys: BTreeSet<String> = BTreeSet::new();
-    if let Some(cached) = rec.cached_host_shares.get(host_pk) {
-        for entry in cached {
-            if !matches!(
-                entry.kind,
-                hogman_dag::HostShareKind::Web | hogman_dag::HostShareKind::Folder
-            ) {
-                continue;
-            }
-            keys.insert(entry.slug.clone());
-        }
-    }
-    if let Some(ref dir) = rec.directory {
-        for def in dir.shares.values() {
-            if def.host_pubkey == *host_pk {
-                keys.insert(def.share_slug.clone());
-            }
-        }
-    }
-    keys.len()
-}
-
-fn count_server_stream_services_local(
-    auth_state: Option<&AuthorityState>,
-    rec: &PenClientRecord,
-    host_pk: &Ed25519PublicKey,
-) -> usize {
-    if let Some(st) = auth_state {
-        return crate::ops::resolve_effective_connect_services(st, rec)
-            .into_iter()
-            .filter(|s| s.host_peer_id == *host_pk)
-            .count();
-    }
-    rec.cached_host_shares
-        .get(host_pk)
-        .map_or(0, |entries| {
-            entries
-                .iter()
-                .filter(|e| e.kind == hogman_dag::HostShareKind::Stream && e.validate().is_ok())
-                .count()
-        })
-}
-
-/// Collects strictly read-only Web/Folder [`ShareStatusView`] entries for one pen
-/// (`resolve_effective_pen_shares` excluding `HostShareKind::Stream`, plus active non-orphaned
-/// `DirectorySnapshot.shares` with `grant_active: false`), never exposing `grant_id` or 64-hex
-/// `host_pubkey` (`#4665` §5, `#6101`).
-pub(crate) fn collect_pen_shares_readonly(
-    auth_state: Option<&AuthorityState>,
-    rec: &PenClientRecord,
-    now_unix: i64,
-) -> Vec<ShareStatusView> {
-    if !matches!(rec.status, PenLifecycleStatus::Active) {
-        return Vec::new();
-    }
-    if auth_state.is_some_and(|st| st.is_frozen() || st.is_pending_delete()) {
-        return Vec::new();
-    }
-
-    let lookup_host_identity = |host_pk: &Ed25519PublicKey| -> (String, Option<String>) {
-        match rec.directory.as_ref().and_then(|d| d.members.get(host_pk)) {
-            Some(profile) => (
-                sanitize_device_render(&profile.device_name, host_pk),
-                Some(sanitize_render(&profile.handle)),
-            ),
-            None => (sanitize_device_render("device", host_pk), None),
-        }
-    };
-
-    let mut shares_by_slug: BTreeMap<String, ShareStatusView> = BTreeMap::new();
-
-    if let Some(st) = auth_state {
-        for route in crate::ops::resolve_effective_pen_shares(st, rec, now_unix) {
-            if route.kind == HostShareKind::Stream {
-                continue;
-            }
-            let safe_slug = sanitize_render(&route.share_slug);
-            let safe_fqdn = sanitize_render(&route.fqdn);
-            let safe_display = sanitize_render(&route.display_name);
-            let (kind_str, url) = match route.kind {
-                HostShareKind::Web => ("web", Some(format!("https://{safe_fqdn}/"))),
-                HostShareKind::Folder => ("folder", Some(format!("https://{safe_fqdn}/"))),
-                HostShareKind::Stream => continue,
-            };
-            let (host_device_name, host_handle) = lookup_host_identity(&route.host_pubkey);
-            shares_by_slug.insert(
-                safe_slug.clone(),
-                ShareStatusView {
-                    share_slug: safe_slug,
-                    fqdn: safe_fqdn,
-                    url,
-                    display_name: safe_display,
-                    kind: kind_str,
-                    host_device_name,
-                    host_handle,
-                    hosted_by_this_device: route.host_pubkey == rec.device_pubkey,
-                    grant_active: true,
-                },
-            );
-        }
-    }
-
-    if let Some(ref dir) = rec.directory {
-        let orphaned: BTreeSet<&str> = rec
-            .orphaned_share_slugs
-            .iter()
-            .map(String::as_str)
-            .collect();
-        for (share_key, def) in &dir.shares {
-            let scope_key = crate::state::canonical_share_scope_key(&def.share_slug);
-            if orphaned.contains(scope_key.as_str()) {
-                continue;
-            }
-            if auth_state.is_some_and(|st| !st.is_host_active(&def.host_pubkey)) {
-                continue;
-            }
-            let Ok(label) = ShareLabel::new(&def.share_slug, &rec.pen_slug) else {
-                continue;
-            };
-            if share_key.as_str() != label.as_label().as_str() {
-                continue;
-            }
-            let Ok(fqdn) = label.to_fqdn(&rec.pen_apex) else {
-                continue;
-            };
-            let safe_slug = sanitize_render(&def.share_slug);
-            if shares_by_slug.contains_key(&safe_slug) {
-                continue;
-            }
-            let matching_host_entry = rec
-                .cached_host_shares
-                .get(&def.host_pubkey)
-                .and_then(|entries| {
-                    entries.iter().find(|e| {
-                        e.slug == def.share_slug
-                            && matches!(e.kind, HostShareKind::Web | HostShareKind::Folder)
-                            && e.validate().is_ok()
-                    })
-                });
-            let kind = matching_host_entry
-                .map(|e| e.kind)
-                .unwrap_or(HostShareKind::Web);
-            let safe_fqdn = sanitize_render(&fqdn);
-            let (kind_str, url) = match kind {
-                HostShareKind::Web => ("web", Some(format!("https://{safe_fqdn}/"))),
-                HostShareKind::Folder => ("folder", Some(format!("https://{safe_fqdn}/"))),
-                HostShareKind::Stream => continue,
-            };
-            let (host_device_name, host_handle) = lookup_host_identity(&def.host_pubkey);
-            shares_by_slug.insert(
-                safe_slug.clone(),
-                ShareStatusView {
-                    share_slug: safe_slug,
-                    fqdn: safe_fqdn,
-                    url,
-                    display_name: sanitize_render(&def.display_name),
-                    kind: kind_str,
-                    host_device_name,
-                    host_handle,
-                    hosted_by_this_device: def.host_pubkey == rec.device_pubkey,
-                    grant_active: false,
-                },
-            );
-        }
-    }
-
-    shares_by_slug.into_values().collect()
-}
-
-fn build_pen_status_view(
-    state_dir: &Path,
-    store: &ClientStore,
-    rec: &PenClientRecord,
-) -> PenStatusView {
-    let errors = Vec::new();
-    let mut warnings = Vec::new();
-    let auth_state = match store.load_pen_authority_log_readonly(&rec.group_id) {
-        Ok(st) => st,
-        Err(err) => {
-            let log_path = store.authority_log_path(&rec.group_id);
-            warnings.push(format!(
-                "authority log '{}' failed to load ({}) — run `hogman doctor` or `hogman status --sync --pen {}`",
-                sanitize_cli_display(&log_path.display().to_string()),
-                sanitize_cli_display(&err.to_string()),
-                sanitize_render(&rec.pen_slug)
-            ));
-            None
-        }
-    };
-
-    let (status, delete_seq, delete_at_unix) = match &rec.status {
-        PenLifecycleStatus::Active if rec.head_seq == 0 => {
-            ("pending approval".to_owned(), None, None)
-        }
-        PenLifecycleStatus::Active => ("active".to_owned(), None, None),
-        PenLifecycleStatus::Quarantined { .. } => ("quarantined".to_owned(), None, None),
-        PenLifecycleStatus::Frozen { .. } => ("frozen".to_owned(), None, None),
-        PenLifecycleStatus::PendingDelete {
-            delete_seq,
-            delete_at_unix,
-            ..
-        } => (
-            "pending delete".to_owned(),
-            Some(*delete_seq),
-            *delete_at_unix,
-        ),
-    };
-
-    let effective_pk_owner = auth_state.as_ref().map_or(rec.pk_owner, |st| st.pk_owner());
-    let head_seq = auth_state.as_ref().map_or(rec.head_seq, |st| st.head_seq());
-    let owner_epoch = auth_state
-        .as_ref()
-        .map_or(rec.owner_epoch, |st| st.owner_epoch());
-    let gmk_epoch = auth_state
-        .as_ref()
-        .map_or(rec.gmk_epoch, |st| st.gmk_epoch());
-    let owner_inspection = open_owner_vault_readonly(state_dir).inspect_owner_state(rec.group_id);
-    let (is_owner, owner_key_custody, staged_recovery_keys) = match owner_inspection {
-        Ok(ref info) => {
-            if let Err(err) = info.verify_custody_consistency(&rec.pen_slug, rec.owner_vault_sealed)
-            {
-                warnings.push(sanitize_cli_display(&err.to_string()));
-            }
-            if info.leftover_plaintext_with_sealed_vault {
-                warnings.push(format!(
-                    "leftover unencrypted plaintext owner key file(s) exist alongside sealed vault; run `hogman pen lock --pen {}` to wipe them",
-                    sanitize_render(&rec.pen_slug)
-                ));
-            }
-            let owner_ok = match info.matches_active_owner(&effective_pk_owner) {
-                Ok(v) => v,
-                Err(err) => {
-                    if !warnings.iter().any(|w| w.contains(&err)) {
-                        warnings.push(err);
-                    }
-                    false
-                }
-            };
-            (
-                owner_ok,
-                Some(info.custody.as_str().to_owned()),
-                info.format_staged_recovery_notes(owner_epoch, None),
-            )
-        }
-        Err(err) => {
-            let safe = sanitize_cli_display(&err.to_string());
-            warnings.push(format!("owner vault could not be inspected ({safe})"));
-            (
-                false,
-                None,
-                vec![format!("owner vault could not be inspected ({safe})")],
-            )
-        }
-    };
-    let (owner_handle, owner_peer_id) =
-        resolve_pen_owner_info(auth_state.as_ref(), rec, &effective_pk_owner, is_owner);
-
-    let mut grouped: BTreeMap<String, (Option<String>, Vec<DeviceStatusView>)> = BTreeMap::new();
-    if let Some(ref st) = auth_state {
-        for (pk, dev_rec) in st.active_devices() {
-            let is_host = dev_rec.is_host && st.is_host_active(pk);
-            let profile_opt = rec.directory.as_ref().and_then(|d| d.members.get(pk));
-            let (raw_handle, raw_dev_name) = profile_opt
-                .map(|p| (p.handle.as_str(), p.device_name.as_str()))
-                .unwrap_or(("(unknown)", "device"));
-            let member_id_hex = profile_opt.and_then(|p| p.member_id).map(hex::encode);
-            let handle = sanitize_render(raw_handle);
-            let device_name = sanitize_device_render(raw_dev_name, pk);
-            let share_count = if is_host {
-                Some(count_server_shares_local(rec, pk))
-            } else {
-                None
-            };
-            let stream_service_count = if is_host {
-                Some(count_server_stream_services_local(Some(st), rec, pk))
-            } else {
-                None
-            };
-            let entry = grouped.entry(handle).or_insert_with(|| (None, Vec::new()));
-            if entry.0.is_none() {
-                entry.0 = member_id_hex;
-            }
-            entry.1.push(DeviceStatusView {
-                device_name,
-                fingerprint: short_device_fingerprint(pk),
-                peer_id: pk.to_hex(),
-                role: if is_host { "SERVER" } else { "personal" },
-                is_host,
-                is_this_device: *pk == rec.device_pubkey,
-                share_count,
-                stream_service_count,
-            });
-        }
-    } else if let Some(ref dir) = rec.directory {
-        for (pk, profile) in &dir.members {
-            let is_host = *pk == rec.device_pubkey && rec.is_host;
-            let handle = sanitize_render(&profile.handle);
-            let device_name = sanitize_device_render(&profile.device_name, pk);
-            let member_id_hex = profile.member_id.map(hex::encode);
-            let share_count = if is_host {
-                Some(count_server_shares_local(rec, pk))
-            } else {
-                None
-            };
-            let stream_service_count = if is_host {
-                Some(count_server_stream_services_local(None, rec, pk))
-            } else {
-                None
-            };
-            let entry = grouped.entry(handle).or_insert_with(|| (None, Vec::new()));
-            if entry.0.is_none() {
-                entry.0 = member_id_hex;
-            }
-            entry.1.push(DeviceStatusView {
-                device_name,
-                fingerprint: short_device_fingerprint(pk),
-                peer_id: pk.to_hex(),
-                role: if is_host { "SERVER" } else { "personal" },
-                is_host,
-                is_this_device: *pk == rec.device_pubkey,
-                share_count,
-                stream_service_count,
-            });
-        }
-    }
-
-    let mut members: Vec<MemberStatusView> = Vec::with_capacity(grouped.len());
-    for (handle, (member_id, mut devices)) in grouped {
-        devices.sort_by(|a, b| {
-            a.device_name
-                .cmp(&b.device_name)
-                .then_with(|| a.fingerprint.cmp(&b.fingerprint))
-        });
-        members.push(MemberStatusView {
-            handle,
-            member_id,
-            devices,
-        });
-    }
-
-    let pending_notices: Vec<PendingNoticeStatusView> = rec
-        .pending_notices
-        .iter()
-        .map(|notice| match notice {
-            PendingNotice::NewMemberDevice {
-                handle,
-                device_name,
-                device_pubkey_hex,
-                fingerprint,
-            } => {
-                let (safe_dn, short_fp) = match Ed25519PublicKey::from_hex(device_pubkey_hex) {
-                    Ok(pk) => (
-                        sanitize_device_render(device_name, &pk),
-                        short_device_fingerprint(&pk),
-                    ),
-                    Err(_) => {
-                        let short: String = fingerprint.chars().take(9).collect();
-                        (sanitize_render(device_name), sanitize_cli_display(&short))
-                    }
-                };
-                PendingNoticeStatusView {
-                    kind: "new_member_device",
-                    handle: Some(sanitize_render(handle)),
-                    device_name: Some(safe_dn),
-                    short_fingerprint: Some(short_fp),
-                    overflow_count: None,
-                }
-            }
-            PendingNotice::NewMemberDeviceOverflow { count } => PendingNoticeStatusView {
-                kind: "new_member_device_overflow",
-                handle: None,
-                device_name: None,
-                short_fingerprint: None,
-                overflow_count: Some(*count),
-            },
-            PendingNotice::HostingEnabled => PendingNoticeStatusView {
-                kind: "hosting_enabled",
-                handle: None,
-                device_name: None,
-                short_fingerprint: None,
-                overflow_count: None,
-            },
-        })
-        .collect();
-
-    let self_revokes_since_gmk_rotation = if is_owner {
-        auth_state
-            .as_ref()
-            .map_or(0, crate::ops::count_self_revokes_since_last_gmk_rotation)
-    } else {
-        0
-    };
-
-    let orphaned_share_slugs: Vec<String> = rec
-        .orphaned_share_slugs
-        .iter()
-        .map(|s| sanitize_render(s))
-        .collect();
-
-    let dir_seq = rec.directory_seq;
-    let directory_etag = crate::daemon::format_directory_etag(owner_epoch, gmk_epoch, dir_seq);
-    let stream_service_count = auth_state
-        .as_ref()
-        .map(|st| crate::ops::resolve_effective_connect_services(st, rec).len());
-
-    let now_unix = crate::ops::unix_now_secs();
-    let shares = collect_pen_shares_readonly(auth_state.as_ref(), rec, now_unix);
-
-    let safe_slug = sanitize_render(&rec.pen_slug);
-    let dir_ref = rec.directory.as_ref();
-    let member_ids_active =
-        dir_ref.is_some_and(hogman_dag::DirectorySnapshot::is_phase_b_identity_active);
-    let handles_exhausted = dir_ref.is_some_and(hogman_dag::DirectorySnapshot::handles_exhausted);
-    let handles_exhausted_at_unix = dir_ref.and_then(|d| d.handles_exhausted_at_unix);
-    let members_can_host = dir_ref.is_none_or(|d| d.members_can_host);
-    let retired_handles: Vec<RetiredHandleStatusView> = dir_ref
-        .map(|d| {
-            d.retired_handles
-                .iter()
-                .map(|(h, mid)| {
-                    let pending_restore_expires_at_unix = if is_owner {
-                        rec.pending_restored_member_ids
-                            .get(h)
-                            .filter(|p| p.is_active_at(now_unix) && p.member_id == *mid)
-                            .map(|p| p.expires_at_unix)
-                    } else {
-                        None
-                    };
-                    RetiredHandleStatusView {
-                        handle: sanitize_render(h),
-                        member_id: hex::encode(mid),
-                        pending_restore_expires_at_unix,
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if handles_exhausted {
-        let latch_desc = handles_exhausted_at_unix
-            .map(|ts| format!(" (latched {})", super::style::format_unix_brief(ts)))
-            .unwrap_or_default();
-        warnings.push(format!(
-            "retired handles reached the 512-entry limit{latch_desc}; new member handles and renames are paused — run `hogman pen recover --pen {safe_slug} --clear-retired-handles` after auditing app accounts"
-        ));
-    }
-
-    if matches!(rec.status, PenLifecycleStatus::Active)
-        && let Some(ref st) = auth_state
-    {
-        for conflict in crate::ops::detect_share_slug_conflicts(st, rec, now_unix) {
-            let safe_share = sanitize_render(&conflict.share_slug);
-            let competing: Vec<String> = conflict
-                .competing_hosts
-                .iter()
-                .map(|pk| match rec.directory.as_ref().and_then(|d| d.members.get(pk)) {
-                    Some(p) => format!(
-                        "@{}/{} [{}]",
-                        sanitize_render(&p.handle),
-                        sanitize_device_render(&p.device_name, pk),
-                        short_device_fingerprint(pk)
-                    ),
-                    None => format!("[{}]", short_device_fingerprint(pk)),
-                })
-                .collect();
-            if conflict.pinned_host.is_none() && !conflict.orphaned {
-                warnings.push(format!(
-                    "Share slug collision on '{safe_share}': advertised by multiple hosts ({}) — routing paused until owner runs `hogman share assign {safe_share} --device <host> --pen {safe_slug}`",
-                    competing.join(", ")
-                ));
-            } else if let Some(pinned_pk) = conflict.pinned_host {
-                warnings.push(format!(
-                    "Share '{safe_share}' pinned to [{}] is also advertised by {} (ignored; owner can reassign via `hogman share assign {safe_share} --device <host> --pen {safe_slug}`)",
-                    short_device_fingerprint(&pinned_pk),
-                    competing.join(", ")
-                ));
-            }
-        }
-    }
-
-    let this_profile = rec
-        .directory
-        .as_ref()
-        .and_then(|d| d.members.get(&rec.device_pubkey));
-    let this_handle = this_profile.map(|p| sanitize_render(&p.handle));
-    let this_member_id = this_profile.and_then(|p| p.member_id).map(hex::encode);
-    let this_is_host = matches!(rec.status, PenLifecycleStatus::Active)
-        && auth_state.as_ref().map_or(rec.is_host, |st| {
-            !st.is_frozen() && !st.is_pending_delete() && st.is_host_active(&rec.device_pubkey)
-        });
-
-    PenStatusView {
-        pen_slug: safe_slug,
-        pen_apex: sanitize_render(&rec.pen_apex),
-        group_id: rec.group_id.to_hex(),
-        this_peer_id: rec.device_pubkey.to_hex(),
-        this_handle,
-        this_member_id,
-        this_is_host,
-        status,
-        delete_seq,
-        delete_at_unix,
-        is_owner,
-        owner_key_custody,
-        owner_handle,
-        owner_peer_id,
-        head_seq,
-        owner_epoch,
-        gmk_epoch,
-        dir_seq,
-        directory_etag,
-        member_ids_active,
-        handles_exhausted,
-        handles_exhausted_at_unix,
-        retired_handles,
-        members_can_host,
-        members,
-        shares,
-        stream_service_count,
-        pending_notices,
-        orphaned_share_slugs,
-        self_revokes_since_gmk_rotation,
-        staged_recovery_keys,
-        errors,
-        warnings,
-    }
-}
-
 /// Builds a strictly read-only [`StatusReport`] from local state + config (zero network calls,
 /// zero file writes).
 pub fn build_status_report(
@@ -761,46 +49,7 @@ pub fn build_status_report(
     socket_path: &Path,
     pen_filter: Option<&str>,
 ) -> anyhow::Result<StatusReport> {
-    let store = ClientStore::open_readonly(state_dir.to_path_buf())?;
-
-    let mut active_slugs: Vec<String> = store
-        .list_pens()
-        .into_iter()
-        .filter(|r| matches!(r.status, PenLifecycleStatus::Active))
-        .map(|r| r.pen_slug.clone())
-        .collect();
-    active_slugs.sort();
-
-    let default_pen = if active_slugs.len() == 1 {
-        Some(sanitize_render(&active_slugs[0]))
-    } else if let Some(ref configured) = config.default_pen {
-        store
-            .find_by_slug(configured)
-            .filter(|r| matches!(r.status, PenLifecycleStatus::Active))
-            .map(|r| sanitize_render(&r.pen_slug))
-    } else {
-        None
-    };
-
-    let mut records: Vec<&PenClientRecord> = match pen_filter {
-        Some(slug) => {
-            let rec = store
-                .find_by_slug(slug)
-                .ok_or_else(|| anyhow::anyhow!("pen '{slug}' not found in local state"))?;
-            vec![rec]
-        }
-        None => store.list_pens(),
-    };
-    records.sort_by(|a, b| {
-        a.pen_slug
-            .cmp(&b.pen_slug)
-            .then_with(|| a.group_id.cmp(&b.group_id))
-    });
-
-    let pens = records
-        .into_iter()
-        .map(|rec| build_pen_status_view(state_dir, &store, rec))
-        .collect();
+    let local = crate::ops::build_local_status_snapshot(state_dir, config, pen_filter)?;
 
     let (daemon_socket_ready, raw_socket_error) =
         crate::native_host::check_daemon_socket_status(socket_path);
@@ -818,21 +67,17 @@ pub fn build_status_report(
     );
     #[cfg(not(unix))]
     let (api_socket_ready, dial_socket_ready) = (false, false);
-    #[cfg(feature = "dev-client")]
-    let client_channel = Some("dev-client".to_owned());
-    #[cfg(not(feature = "dev-client"))]
-    let client_channel = None;
 
     Ok(StatusReport {
-        client_channel,
-        default_pen,
-        state_dir: sanitize_cli_display(&state_dir.display().to_string()),
-        hot_key_backend: crate::state::hot_key_backend_name().to_owned(),
+        client_channel: local.client_channel,
+        default_pen: local.default_pen,
+        state_dir: local.state_dir,
+        hot_key_backend: local.hot_key_backend,
         daemon_socket_ready,
         daemon_socket_error,
         api_socket_ready,
         dial_socket_ready,
-        pens,
+        pens: local.pens,
     })
 }
 
@@ -906,70 +151,47 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
         if !pen.members_can_host {
             out.push_str("  Policy: members_can_host=off (new non-owner joins default to client-only)\n");
         }
+        let push_note = |out: &mut String, prefix: &str, body: &str, cont: &str| {
+            out.push_str(&super::style::wrap_indented(body, super::style::WRAP_WIDTH, prefix, cont));
+            out.push('\n');
+        };
         for rh in &pen.retired_handles {
             if let Some(exp) = rh.pending_restore_expires_at_unix {
                 let prefix = format!("  {} ", super::style::warn("! Pending restore:", use_color));
                 let body = format!(
                     "@{} (member_id {}, expires {}) — approve with `hogman inbox approve --pen {}` or cancel with `hogman pen restore {} --cancel --pen {}`",
-                    rh.handle,
-                    rh.member_id,
-                    super::style::format_unix_brief(exp),
-                    pen.pen_slug,
-                    rh.handle,
-                    pen.pen_slug,
+                    rh.handle, rh.member_id, super::style::format_unix_brief(exp), pen.pen_slug, rh.handle, pen.pen_slug,
                 );
-                out.push_str(&format!(
-                    "{}\n",
-                    super::style::wrap_indented(&body, super::style::WRAP_WIDTH, &prefix, "    ")
-                ));
+                push_note(&mut out, &prefix, &body, "    ");
             }
         }
         if let Some(delete_seq) = pen.delete_seq {
-            let when = match pen.delete_at_unix {
-                Some(ts) => format!(", scheduled purge {}", super::style::format_unix_brief(ts)),
-                None => String::new(),
-            };
-            let prefix = format!(
-                "  {} ",
-                super::style::warn("! Pending deletion:", use_color)
-            );
+            let when = pen
+                .delete_at_unix
+                .map(|ts| format!(", scheduled purge {}", super::style::format_unix_brief(ts)))
+                .unwrap_or_default();
+            let prefix = format!("  {} ", super::style::warn("! Pending deletion:", use_color));
             let body = format!(
                 "delete_seq={delete_seq}{when} (72-hour freeze window) — cancel with `hogman pen cancel-delete {}`",
                 pen.pen_slug
             );
-            out.push_str(&format!(
-                "{}\n",
-                super::style::wrap_indented(&body, super::style::WRAP_WIDTH, &prefix, "    ")
-            ));
+            push_note(&mut out, &prefix, &body, "    ");
         }
-        if !pen.errors.is_empty() {
-            for err in &pen.errors {
-                let prefix = format!("  {} ", super::style::error("! Error:", use_color));
-                out.push_str(&format!(
-                    "{}\n",
-                    super::style::wrap_indented(err, super::style::WRAP_WIDTH, &prefix, "    ")
-                ));
-            }
+        for err in &pen.errors {
+            let prefix = format!("  {} ", super::style::error("! Error:", use_color));
+            push_note(&mut out, &prefix, err, "    ");
         }
-        if !pen.warnings.is_empty() {
-            for warn in &pen.warnings {
-                let prefix = format!("  {} ", super::style::error("! Warning:", use_color));
-                out.push_str(&format!(
-                    "{}\n",
-                    super::style::wrap_indented(warn, super::style::WRAP_WIDTH, &prefix, "    ")
-                ));
-            }
+        for warn in &pen.warnings {
+            let prefix = format!("  {} ", super::style::error("! Warning:", use_color));
+            push_note(&mut out, &prefix, warn, "    ");
         }
         if !pen.orphaned_share_slugs.is_empty() {
             let prefix = format!("  {} ", super::style::warn("! Orphaned shares:", use_color));
-            let slugs = pen.orphaned_share_slugs.join(", ");
             let body = format!(
-                "{slugs} (pinned host inactive; blocked from takeover until Owner reassigns):"
+                "{} (pinned host inactive; blocked from takeover until Owner reassigns):",
+                pen.orphaned_share_slugs.join(", ")
             );
-            out.push_str(&format!(
-                "{}\n",
-                super::style::wrap_indented(&body, super::style::WRAP_WIDTH, &prefix, "    ")
-            ));
+            push_note(&mut out, &prefix, &body, "    ");
             for slug in &pen.orphaned_share_slugs {
                 out.push_str(&format!(
                     "    hogman share assign {slug} --device <host> --pen {}\n",
@@ -977,19 +199,9 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                 ));
             }
         }
-
-        if !pen.staged_recovery_keys.is_empty() {
-            for note in &pen.staged_recovery_keys {
-                let prefix = format!(
-                    "  {} ",
-                    super::style::warn("! Staged recovery key:", use_color)
-                );
-                let body = format!("{note} — run `hogman status --sync`");
-                out.push_str(&format!(
-                    "{}\n",
-                    super::style::wrap_indented(&body, super::style::WRAP_WIDTH, &prefix, "    ")
-                ));
-            }
+        for note in &pen.staged_recovery_keys {
+            let prefix = format!("  {} ", super::style::warn("! Staged recovery key:", use_color));
+            push_note(&mut out, &prefix, &format!("{note} — run `hogman status --sync`"), "    ");
         }
 
         out.push('\n');
@@ -1010,13 +222,7 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                 .iter()
                 .flat_map(|m| m.devices.iter())
                 .filter_map(|d| d.share_count)
-                .map(|n| {
-                    if n == 1 {
-                        "1 share".len()
-                    } else {
-                        format!("{n} shares").len()
-                    }
-                })
+                .map(|n| if n == 1 { 7 } else { format!("{n} shares").len() })
                 .max()
                 .unwrap_or(0);
             for member in &pen.members {
@@ -1024,18 +230,14 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                 for dev in &member.devices {
                     let name_pad = name_width.saturating_sub(dev.device_name.chars().count());
                     let role_padded = format!("{:<8}", dev.role);
-                    let shares_text =
-                        match (dev.share_count, dev.stream_service_count.filter(|&m| m > 0)) {
-                        (Some(1), Some(1)) => "1 share, 1 stream".to_owned(),
-                        (Some(1), Some(m)) => format!("1 share, {m} streams"),
-                        (Some(n), Some(1)) => format!("{n} shares, 1 stream"),
-                        (Some(n), Some(m)) => format!("{n} shares, {m} streams"),
-                        (Some(1), None) => "1 share".to_owned(),
-                        (Some(n), None) => format!("{n} shares"),
-                        (None, Some(1)) => "1 stream".to_owned(),
-                        (None, Some(m)) => format!("{m} streams"),
-                        (None, None) => String::new(),
-                    };
+                    let mut parts = Vec::new();
+                    if let Some(n) = dev.share_count {
+                        parts.push(if n == 1 { "1 share".to_owned() } else { format!("{n} shares") });
+                    }
+                    if let Some(m) = dev.stream_service_count.filter(|&m| m > 0) {
+                        parts.push(if m == 1 { "1 stream".to_owned() } else { format!("{m} streams") });
+                    }
+                    let shares_text = parts.join(", ");
                     let mut row = format!(
                         "      {}{}  [{}]  {role_padded}",
                         dev.device_name,
@@ -1047,8 +249,7 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                             row.push_str("  ");
                             row.push_str(&shares_text);
                             if dev.is_this_device {
-                                let pad = share_col_width.saturating_sub(shares_text.len());
-                                row.push_str(&" ".repeat(pad));
+                                row.push_str(&" ".repeat(share_col_width.saturating_sub(shares_text.len())));
                             }
                         } else if dev.is_this_device {
                             row.push_str(&" ".repeat(share_col_width + 2));
@@ -1077,18 +278,13 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                 let slug_pad = slug_width.saturating_sub(share.share_slug.chars().count());
                 let target = match share.url.as_deref() {
                     Some(u) => super::style::url(u, use_color),
-                    None => format!(
-                        "hogman connect --pen {} {}",
-                        pen.pen_slug, share.share_slug
-                    ),
+                    None => format!("hogman connect --pen {} {}", pen.pen_slug, share.share_slug),
                 };
-                let mut meta_parts = Vec::new();
-                meta_parts.push(share.kind.to_owned());
                 let host_desc = match share.host_handle.as_deref() {
                     Some(h) if !h.is_empty() => format!("@{h}/{}", share.host_device_name),
                     _ => share.host_device_name.clone(),
                 };
-                meta_parts.push(host_desc);
+                let mut meta_parts = vec![share.kind.to_owned(), host_desc];
                 if share.hosted_by_this_device {
                     meta_parts.push("this device".to_owned());
                 }
@@ -1110,29 +306,22 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
             let prefix = format!("    {} ", super::style::warn("! Notice:", use_color));
             for notice in &pen.pending_notices {
                 let body = match notice.kind {
-                    "new_member_device" => {
-                        let dn = notice.device_name.as_deref().unwrap_or("device");
-                        let fp = notice.short_fingerprint.as_deref().unwrap_or("????-????");
-                        let handle = notice.handle.as_deref().unwrap_or("your account");
-                        format!(
-                            "new device \"{dn}\" [{fp}] was added to your account '{handle}'. If you did not request this, contact your pen owner."
-                        )
-                    }
-                    "new_member_device_overflow" => {
-                        let count = notice.overflow_count.unwrap_or(0);
-                        format!(
-                            "{count} additional new device(s) were added to your account (notice queue cap reached). If you did not request this, contact your pen owner."
-                        )
-                    }
+                    "new_member_device" => format!(
+                        "new device \"{}\" [{}] was added to your account '{}'. If you did not request this, contact your pen owner.",
+                        notice.device_name.as_deref().unwrap_or("device"),
+                        notice.short_fingerprint.as_deref().unwrap_or("????-????"),
+                        notice.handle.as_deref().unwrap_or("your account"),
+                    ),
+                    "new_member_device_overflow" => format!(
+                        "{} additional new device(s) were added to your account (notice queue cap reached). If you did not request this, contact your pen owner.",
+                        notice.overflow_count.unwrap_or(0),
+                    ),
                     "hosting_enabled" => {
                         "hosting enabled for this device; run 'hogman share' to start.".to_owned()
                     }
                     other => other.to_owned(),
                 };
-                out.push_str(&format!(
-                    "{}\n",
-                    super::style::wrap_indented(&body, super::style::WRAP_WIDTH, &prefix, "      ")
-                ));
+                push_note(&mut out, &prefix, &body, "      ");
             }
         }
 
@@ -1143,10 +332,7 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                 pen.self_revokes_since_gmk_rotation, pen.gmk_epoch, pen.pen_slug, pen.pen_slug
             );
             out.push('\n');
-            out.push_str(&format!(
-                "{}\n",
-                super::style::wrap_indented(&body, super::style::WRAP_WIDTH, &prefix, "    ")
-            ));
+            push_note(&mut out, &prefix, &body, "    ");
         }
     }
     out
@@ -1190,20 +376,21 @@ pub(super) fn run_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     use hogman_dag::{
-        AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash,
-        GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GroupId, HybridKemKeyPair, LogOp,
-        MemberProfile, PROTOCOL_VERSION, ShareDefinition, SigAlg, SignupAdmissionVoucher,
-        UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop,
-        sign_genesis_freshness_attestation, wrap_gmk,
+        AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
+        EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GroupId, HostShareKind,
+        HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, ShareDefinition, SigAlg,
+        SignupAdmissionVoucher, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
+        sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
     };
     use url::Url;
 
     use crate::state::{
         HotKeySlot, HotKeychainStore, KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore,
-        open_hot_keychain, open_owner_vault,
+        PenClientRecord, PenLifecycleStatus, open_hot_keychain, open_owner_vault,
     };
 
     struct TempDirGuard(PathBuf);

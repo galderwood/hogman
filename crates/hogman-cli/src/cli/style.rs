@@ -179,29 +179,7 @@ pub(crate) fn wrap_indented(
     out_lines.join("\n")
 }
 
-/// Formats a Unix timestamp (seconds since 1970-01-01 00:00:00 UTC) as a concise human-readable
-/// UTC date/time string like `2026-12-24 22:15 UTC` without external date-library dependencies.
-pub(crate) fn format_unix_brief(ts_unix: i64) -> String {
-    let days = ts_unix.div_euclid(86_400);
-    let secs_of_day = ts_unix.rem_euclid(86_400);
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-
-    // Howard Hinnant's proleptic Gregorian civil_from_days algorithm (exact for all i64 timestamps).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    if m <= 2 {
-        y += 1;
-    }
-    format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC")
-}
+pub(crate) use hogman_client_core::format_unix_brief;
 
 /// Formats the leading 8 hex characters of a key or grant ID as `XXXX-XXXX` (matching
 /// [`crate::ops::format_short_device_fingerprint`]).

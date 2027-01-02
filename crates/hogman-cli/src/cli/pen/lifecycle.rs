@@ -7,37 +7,30 @@ use anyhow::bail;
 use url::Url;
 use zeroize::Zeroize;
 
-use hogman_dag::{
-    AuthorityState, CanonicalCbor, RecoveryPhrase, SignedDirectorySnapshot, SignedLogEntry,
-    sign_pen_slug_binding,
-};
+use hogman_dag::RecoveryPhrase;
 
 use crate::cli::admission::{
-    CanceledSubscription, DEFAULT_SIGNUP_URL, admit_pen_via_signup_with_proxy,
-    cancel_subscription_via_signup_with_proxy, validate_signup_url,
+    CanceledSubscription, cancel_subscription_via_signup_with_proxy, validate_signup_url,
 };
 use crate::cli::args::PenRegisterArgs;
 use crate::cli::knock::{ApprovePromptIo, StdApproveIo};
 use crate::cli::style;
 use crate::cli::terminal::sanitize_cli_display;
-use crate::cli::{CliContext, parse_and_validate_relays};
+use crate::cli::CliContext;
 use crate::config::load_config;
 use crate::ops::{
-    ActiveSubscriptionBlocked, PenDeleteSummary, apply_pinned_relay_hint, canonical_relay_url_str,
-    collect_directory_relay_urls, ensure_not_pen_owner_for_leave, ensure_owner_ek_on_directory,
+    ActiveSubscriptionBlocked, PenDeleteSummary, ensure_not_pen_owner_for_leave,
     execute_leave_pen, execute_pen_cancel_delete, execute_pen_delete, inspect_pen_for_delete,
-    load_owner_secret_key, load_verified_pen_gmk, resolve_pen,
-    unix_now_secs,
+    load_owner_secret_key, register_local_pen, resolve_pen,
 };
-use crate::registry_client::{RegistryClient, RegistryClientError};
 use std::sync::Arc;
 
 use crate::state::{
     ClientStore, OwnerKeyVaultStore, OwnerUnlockCache, PenLifecycleStatus, open_hot_keychain,
-    open_owner_vault, open_owner_vault_with_cache, validate_control_plane_url,
+    open_owner_vault, open_owner_vault_with_cache,
 };
 
-use super::init::{AdmissionInput, load_admission_input};
+use super::init::{load_admission_input, resolve_signup_url_from_config};
 use super::recovery::{
     read_recovery_phrase_from_file, read_recovery_phrase_interactive_masked,
 };
@@ -46,12 +39,7 @@ use super::recovery::{
 pub const B2_BACKUP_RETENTION_DISCLOSURE: &str = "Backups: Backblaze B2 Object Lock retains encrypted pen backup data for up to 28 days after deletion.";
 
 pub(super) fn format_lifecycle_status_label(status: &PenLifecycleStatus) -> &'static str {
-    match status {
-        PenLifecycleStatus::Active => "active",
-        PenLifecycleStatus::Quarantined { .. } => "quarantined",
-        PenLifecycleStatus::Frozen { .. } => "frozen",
-        PenLifecycleStatus::PendingDelete { .. } => "pending delete",
-    }
+    crate::ops::lifecycle_status_label(status)
 }
 
 /// CLI options for `hogman pen delete`.
@@ -99,24 +87,17 @@ fn format_pen_delete_summary(
     interactive_prompt: bool,
 ) -> String {
     let slug = sanitize_cli_display(&summary.pen_slug);
-    let members_word = if summary.member_count == 1 {
-        "member"
-    } else {
-        "members"
-    };
-    let devices_word = if summary.device_count == 1 {
-        "device"
-    } else {
-        "devices"
-    };
-    let shares_word = if summary.share_count == 1 {
-        "share"
-    } else {
-        "shares"
-    };
+    fn plural<'a>(n: usize, s: &'a str, p: &'a str) -> &'a str {
+        if n == 1 { s } else { p }
+    }
     let mut out = format!(
-        "Pen '{slug}'\n  Scope: {} {members_word}, {} {devices_word}, {} {shares_word}\n",
-        summary.member_count, summary.device_count, summary.share_count,
+        "Pen '{slug}'\n  Scope: {} {}, {} {}, {} {}\n",
+        summary.member_count,
+        plural(summary.member_count, "member", "members"),
+        summary.device_count,
+        plural(summary.device_count, "device", "devices"),
+        summary.share_count,
+        plural(summary.share_count, "share", "shares"),
     );
     match summary.plan_tier.as_deref() {
         Some(tier @ ("paid" | "work")) => {
@@ -185,13 +166,11 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
         bail!("--cancel-subscription cannot be combined with --offline");
     }
     let has_explicit_signup_url = opts.signup_url.is_some();
-    let effective_signup_url = match opts.signup_url {
-        Some(u) => u,
-        None => match ctx.config.validated_signup_url(ctx.allow_insecure_http)? {
-            Some(u) => u,
-            None => Url::parse(DEFAULT_SIGNUP_URL).expect("default signup URL is valid"),
-        },
-    };
+    let effective_signup_url = resolve_signup_url_from_config(
+        opts.signup_url.clone(),
+        &ctx.config,
+        ctx.allow_insecure_http,
+    )?;
     if opts.cancel_subscription || has_explicit_signup_url {
         validate_signup_url(&effective_signup_url)?;
     }
@@ -262,13 +241,25 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
         }
     }
 
-    let mut canceled_sub: Option<CanceledSubscription> = None;
-    let out = if opts.cancel_subscription {
-        if !matches!(summary.plan_tier.as_deref(), Some("free" | "paused")) {
-            let sk_owner = load_owner_secret_key(&owner, summary.group_id)?;
+    #[allow(clippy::too_many_arguments)]
+    async fn cancel_and_delete(
+        ctx: &CliContext,
+        store: &mut ClientStore,
+        hot: &crate::state::HotKeychain,
+        owner: &crate::state::OwnerKeyVault,
+        summary: &PenDeleteSummary,
+        opts: &PenDeleteCliOptions,
+        effective_signup_url: &Url,
+        slug: &str,
+        canceled_sub: &mut Option<CanceledSubscription>,
+        skip_cancel: bool,
+    ) -> anyhow::Result<crate::ops::PenDeleteOutcome> {
+        if !skip_cancel {
+            validate_signup_url(effective_signup_url)?;
+            let sk_owner = load_owner_secret_key(owner, summary.group_id)?;
             let proxy = ctx.config.validated_proxy_url()?;
-            canceled_sub = cancel_subscription_via_signup_with_proxy(
-                &effective_signup_url,
+            *canceled_sub = cancel_subscription_via_signup_with_proxy(
+                effective_signup_url,
                 &sk_owner,
                 &summary.group_id,
                 summary.owner_epoch,
@@ -276,16 +267,27 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
             )
             .await?;
         }
-        execute_pen_delete(
+        execute_pen_delete(store, hot, owner, &opts.pen, opts.offline, ctx.allow_insecure_http)
+            .await
+            .map_err(|err| format_delete_err_after_cancel(err, canceled_sub.as_ref(), slug))
+    }
+
+    let mut canceled_sub: Option<CanceledSubscription> = None;
+    let out = if opts.cancel_subscription {
+        let skip = matches!(summary.plan_tier.as_deref(), Some("free" | "paused"));
+        cancel_and_delete(
+            ctx,
             &mut store,
             &hot,
             &owner,
-            &opts.pen,
-            opts.offline,
-            ctx.allow_insecure_http,
+            &summary,
+            &opts,
+            &effective_signup_url,
+            &slug,
+            &mut canceled_sub,
+            skip,
         )
-        .await
-        .map_err(|err| format_delete_err_after_cancel(err, canceled_sub.as_ref(), &slug))?
+        .await?
     } else {
         match execute_pen_delete(
             &mut store,
@@ -313,27 +315,19 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
                     io.write_output("Cancelled.\n")?;
                     return Ok(());
                 }
-                validate_signup_url(&effective_signup_url)?;
-                let sk_owner = load_owner_secret_key(&owner, summary.group_id)?;
-                let proxy = ctx.config.validated_proxy_url()?;
-                canceled_sub = cancel_subscription_via_signup_with_proxy(
-                    &effective_signup_url,
-                    &sk_owner,
-                    &summary.group_id,
-                    summary.owner_epoch,
-                    proxy.as_ref(),
-                )
-                .await?;
-                execute_pen_delete(
+                cancel_and_delete(
+                    ctx,
                     &mut store,
                     &hot,
                     &owner,
-                    &opts.pen,
-                    opts.offline,
-                    ctx.allow_insecure_http,
+                    &summary,
+                    &opts,
+                    &effective_signup_url,
+                    &slug,
+                    &mut canceled_sub,
+                    false,
                 )
-                .await
-                .map_err(|err| format_delete_err_after_cancel(err, canceled_sub.as_ref(), &slug))?
+                .await?
             }
             Err(err) => return Err(err),
         }
@@ -462,19 +456,15 @@ pub(super) async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
         .flatten()
         .map_or(rec.pk_owner, |st| st.pk_owner());
 
-    // Check `--phrase-file` / `--recovery` BEFORE inspecting or touching `owner_vault` so
-    // recovery-based cancel-delete never prompts for or depends on a locked/corrupt vault (`I-137`).
-    let recovery_phrase = if let Some(ref path) = phrase_file {
-        Some(read_recovery_phrase_from_file(path)?)
-    } else if recovery {
+    let read_interactive_phrase = async |io: &mut IO| -> anyhow::Result<RecoveryPhrase> {
         if !interactive {
             bail!("non-interactive recovery cancel-delete requires --phrase-file <path|->");
         }
-        let parsed = if use_no_echo_stdin {
+        if use_no_echo_stdin {
             read_recovery_phrase_interactive_masked(
                 "pass the recovery phrase via --phrase-file instead",
             )
-            .await?
+            .await
         } else {
             io.write_prompt("Enter 24-word recovery phrase: ")?;
             let Some(mut line) = io.read_line()? else {
@@ -482,36 +472,24 @@ pub(super) async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
             };
             let res = RecoveryPhrase::parse(line.trim());
             line.zeroize();
-            res?
-        };
-        Some(parsed)
+            res.map_err(Into::into)
+        }
+    };
+
+    // Check `--phrase-file` / `--recovery` BEFORE inspecting or touching `owner_vault` so
+    // recovery-based cancel-delete never prompts for or depends on a locked/corrupt vault (`I-137`).
+    let recovery_phrase = if let Some(ref path) = phrase_file {
+        Some(read_recovery_phrase_from_file(path)?)
+    } else if recovery {
+        Some(read_interactive_phrase(io).await?)
     } else {
         let has_local_owner_key = owner
             .inspect_owner_state(rec.group_id)?
             .matches_active_owner(&effective_pk_owner)
             .unwrap_or(false);
         if !has_local_owner_key {
-            if !interactive {
-                bail!("non-interactive recovery cancel-delete requires --phrase-file <path|->");
-            }
-            let parsed = if use_no_echo_stdin {
-                read_recovery_phrase_interactive_masked(
-                    "pass the recovery phrase via --phrase-file instead",
-                )
-                .await?
-            } else {
-                io.write_prompt("Enter 24-word recovery phrase: ")?;
-                let Some(mut line) = io.read_line()? else {
-                    bail!("canceled (EOF)");
-                };
-                let res = RecoveryPhrase::parse(line.trim());
-                line.zeroize();
-                res?
-            };
-            Some(parsed)
+            Some(read_interactive_phrase(io).await?)
         } else {
-            // Using local owner key for cancel-delete (NOT --recovery / --phrase-file):
-            // unlock password-sealed vault cleanly now.
             let pw_source = crate::cli::owner_unlock::PasswordSource::InteractiveOrFile {
                 password_file: ctx.password_file.as_deref(),
                 interactive: interactive && !ctx.json,
@@ -733,10 +711,8 @@ pub(super) async fn run_pen_register(
             format_lifecycle_status_label(&rec.status)
         );
     }
-
-    let target_registry = registry.unwrap_or_else(|| rec.registry_url.clone());
-    validate_control_plane_url("registry", &target_registry, ctx.allow_insecure_http)?;
-
+    let target_registry = registry.clone().unwrap_or_else(|| rec.registry_url.clone());
+    crate::state::validate_control_plane_url("registry", &target_registry, ctx.allow_insecure_http)?;
     let pw_source = crate::cli::owner_unlock::PasswordSource::from_cli(
         ctx.password_file.as_deref(),
         ctx.json,
@@ -748,50 +724,9 @@ pub(super) async fn run_pen_register(
         true,
         &pw_source,
     )?;
-    let sk_owner = load_owner_secret_key(&owner, rec.group_id)?;
-    let pending_genesis = store.load_pending_op(&rec.group_id, 1)?;
-    let has_pending_genesis = pending_genesis.is_some();
-    let genesis_entry = if let Some(pending) = pending_genesis {
-        SignedLogEntry::from_canonical_cbor(&pending.canonical_cbor)?
-    } else if let Some(local_state) = store.load_pen_authority_log(&rec.group_id)? {
-        local_state.entry(1).cloned().ok_or_else(|| {
-            anyhow::anyhow!(
-                "local Genesis entry (seq=1) not found in authority log for pen '{}'",
-                rec.pen_slug
-            )
-        })?
-    } else {
-        bail!(
-            "local Genesis entry (seq=1) not found for pen '{}' (initialize locally with `hogman init --offline` first)",
-            rec.pen_slug
-        );
-    };
 
-    let genesis_state = AuthorityState::from_genesis(genesis_entry.clone())?;
-    if genesis_state.group_id() != rec.group_id || genesis_state.genesis_hash() != rec.genesis_hash
-    {
-        bail!(
-            "local Genesis entry does not match pinned (group_id, genesis_hash) for pen '{}'",
-            rec.pen_slug
-        );
-    }
-    if sk_owner.public_key() != genesis_state.pk_owner()
-        || sk_owner.public_key() != rec.genesis_pk_owner
-    {
-        bail!(
-            "local owner key does not match the original owner key for pen '{}'",
-            rec.pen_slug
-        );
-    }
-    let gmk = load_verified_pen_gmk(&hot, &genesis_state)?;
-
-    let signup_url = match signup_url {
-        Some(u) => u,
-        None => match ctx.config.validated_signup_url(ctx.allow_insecure_http)? {
-            Some(u) => u,
-            None => Url::parse(DEFAULT_SIGNUP_URL).expect("default signup URL is valid"),
-        },
-    };
+    let signup_url =
+        resolve_signup_url_from_config(signup_url, &ctx.config, ctx.allow_insecure_http)?;
     let proxy = ctx.config.validated_proxy_url()?;
 
     // Validate admission inputs BEFORE redeeming any single-use claim code or hitting registry.
@@ -807,324 +742,50 @@ pub(super) async fn run_pen_register(
     )
     .await?;
 
-    if !ctx.allow_insecure_http
-        && matches!(admission_input, AdmissionInput::None)
-        && rec.admission_voucher.is_none()
-    {
-        bail!(
-            "online `hogman pen register` requires signup admission: pass --claim-code-stdin (or --claim-code-file <path>), or pass --admission-voucher-file <path> (or HOGMAN_ADMISSION_VOUCHER_FILE)"
-        );
-    }
-
-    let client = RegistryClient::new_with_proxy(
-        target_registry.clone(),
-        ctx.allow_insecure_http,
-        proxy.as_ref(),
-    )?;
-
-    let (effective_pen_slug, admission_voucher) = match admission_input {
-        AdmissionInput::None => match rec.admission_voucher.clone() {
-            Some(v) => {
-                v.validate()?;
-                if v.group_id != rec.group_id.to_hex() || v.pen_slug != rec.pen_slug {
-                    bail!(
-                        "persisted admission voucher does not match pen '{}' ({})",
-                        rec.pen_slug,
-                        rec.group_id.to_hex()
-                    );
-                }
-                (rec.pen_slug.clone(), Some(v))
-            }
-            None => (rec.pen_slug.clone(), None),
-        },
-        AdmissionInput::Voucher(voucher) => {
-            if voucher.group_id != rec.group_id.to_hex() {
-                bail!(
-                    "admission voucher group_id '{}' does not match pen '{}' group_id '{}'",
-                    sanitize_cli_display(&voucher.group_id),
-                    sanitize_cli_display(&rec.pen_slug),
-                    sanitize_cli_display(&rec.group_id.to_hex())
-                );
-            }
-            if voucher.pen_slug != rec.pen_slug {
-                bail!(
-                    "admission voucher pen_slug '{}' does not match local pen_slug '{}'",
-                    sanitize_cli_display(&voucher.pen_slug),
-                    sanitize_cli_display(&rec.pen_slug)
-                );
-            }
-            (rec.pen_slug.clone(), Some(voucher))
-        }
-        AdmissionInput::ClaimCode {
-            code,
-            email: norm_email,
-            signup_url: s_url,
-        } => {
-            // Preflight `target_registry` BEFORE spending a single-use claim code (`V2`):
-            // - Already registered (200) -> refuse without calling signup.
-            // - Transport / 5xx / 403 -> fail closed without calling signup.
-            // - 404 Not Found -> safe to check saved voucher and redeem claim code.
-            match client.probe_pen_exists(&sk_owner, &rec.group_id).await {
-                Ok(Some(_meta)) => {
-                    bail!(
-                        "pen '{}' is already registered on {} — refusing to spend a new claim code",
-                        rec.pen_slug,
-                        target_registry
-                    );
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    bail!(
-                        "failed checking whether pen '{}' already exists on {} before spending claim code: {err}",
-                        rec.pen_slug,
-                        target_registry
-                    );
-                }
-            }
-            if let Some(ref saved) = rec.admission_voucher
-                && saved.validate().is_ok()
-                && saved.group_id == rec.group_id.to_hex()
-                && unix_now_secs() <= saved.expires_at
-            {
-                bail!(
-                    "pen '{}' already has an unexpired saved admission voucher; retry `hogman pen register {}` without a claim code to reuse it",
-                    rec.pen_slug,
-                    rec.pen_slug
-                );
-            }
-            let admitted = admit_pen_via_signup_with_proxy(
-                &s_url,
-                &code,
-                &rec.group_id,
-                &rec.pen_slug,
-                norm_email.as_deref(),
-                proxy.as_ref(),
-            )
-            .await?;
-            (admitted.pen, Some(admitted.voucher))
-        }
-    };
-
-    let pen_slug_binding = sign_pen_slug_binding(
-        &sk_owner,
-        rec.group_id,
-        genesis_state.owner_epoch(),
-        &effective_pen_slug,
-    )?;
-    genesis_state.verify_pen_slug_binding(&pen_slug_binding)?;
-
-    let mut dir_snap = rec.directory.clone().unwrap_or_default();
-    if dir_snap.pen_name.is_empty() || dir_snap.pen_name == rec.pen_slug {
-        dir_snap.pen_name = effective_pen_slug.clone();
-    }
-    dir_snap.pen_slug = effective_pen_slug.clone();
-    dir_snap.pen_slug_binding = Some(pen_slug_binding.clone());
-    if dir_snap.allowed_relay_urls.is_empty() && !rec.owner_signed_relay_urls.is_empty() {
-        dir_snap.allowed_relay_urls = collect_directory_relay_urls(&rec.owner_signed_relay_urls)?;
-    }
-    ensure_owner_ek_on_directory(
+    let out = register_local_pen(
+        &mut store,
+        &hot,
         &owner,
-        &genesis_state,
-        &mut dir_snap,
-        rec.directory.as_ref(),
-    )?;
+        &pen,
+        registry,
+        admission_input,
+        proxy.as_ref(),
+        ctx.allow_insecure_http,
+    )
+    .await?;
 
-    // Persist adopted slug, pen_slug_binding, admission_voucher, registry_url, and updated
-    // directory into ClientStore (`0600`) BEFORE `POST /v2/pens` or `PUT /directory` so a
-    // registry failure can be retried cleanly without spending another claim code (`V2`).
-    let has_admission_voucher = admission_voucher.is_some();
-    if has_admission_voucher {
-        let slug_pre = effective_pen_slug.clone();
-        let reg_pre = target_registry.clone();
-        let binding_pre = pen_slug_binding.clone();
-        let voucher_pre = admission_voucher.clone();
-        let dir_pre = dir_snap.clone();
-        store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-            updated_rec.pen_slug = slug_pre;
-            updated_rec.registry_url = reg_pre;
-            updated_rec.pen_slug_binding = Some(binding_pre);
-            updated_rec.admission_voucher = voucher_pre;
-            updated_rec.directory = Some(dir_pre);
-            Ok(())
-        })?;
-    }
-
-    let (plan_tier, pinned_relay_url, allowed_relay_urls) = if !has_pending_genesis {
-        match client.probe_pen_exists(&sk_owner, &rec.group_id).await {
-            Ok(Some(meta)) => (
-                meta.plan_tier,
-                meta.pinned_relay_url,
-                meta.allowed_relay_urls,
-            ),
-            Ok(None) => match client
-                .create_pen(&sk_owner, &genesis_entry, &[], admission_voucher.as_ref())
-                .await
-            {
-                Ok(resp) => {
-                    let _ = store.clear_pending_op(&rec.group_id, 1);
-                    (
-                        resp.plan_tier,
-                        resp.pinned_relay_url,
-                        resp.allowed_relay_urls,
-                    )
-                }
-                Err(err) => {
-                    if has_admission_voucher {
-                        bail!(
-                            "could not register pen '{effective_pen_slug}' with the registry: {err}\nPen '{effective_pen_slug}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen_slug}` before the voucher expires without spending another claim code."
-                        );
-                    }
-                    return Err(err.into());
-                }
-            },
-            Err(err) => {
-                if has_admission_voucher {
-                    bail!(
-                        "failed checking pen '{effective_pen_slug}' status on {target_registry}: {err}; pen '{effective_pen_slug}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen_slug}` without spending another claim code"
-                    );
-                }
-                return Err(err.into());
-            }
-        }
-    } else {
-        match client
-            .create_pen(&sk_owner, &genesis_entry, &[], admission_voucher.as_ref())
-            .await
-        {
-            Ok(resp) => {
-                let _ = store.clear_pending_op(&rec.group_id, 1);
-                (
-                    resp.plan_tier,
-                    resp.pinned_relay_url,
-                    resp.allowed_relay_urls,
-                )
-            }
-            Err(RegistryClientError::HttpStatus {
-                status: 409,
-                code,
-                message,
-            }) => match client.probe_pen_exists(&sk_owner, &rec.group_id).await {
-                Ok(Some(meta))
-                    if meta.head_seq >= 1
-                        && (meta.head_seq > 1 || meta.head_hash == rec.genesis_hash) =>
-                {
-                    let _ = store.clear_pending_op(&rec.group_id, 1);
-                    (
-                        meta.plan_tier,
-                        meta.pinned_relay_url,
-                        meta.allowed_relay_urls,
-                    )
-                }
-                _ => {
-                    return Err(RegistryClientError::HttpStatus {
-                        status: 409,
-                        code,
-                        message,
-                    }
-                    .into());
-                }
-            },
-            Err(err) => {
-                if has_admission_voucher {
-                    bail!(
-                        "POST /v2/pens to {target_registry} failed: {err}; pen '{effective_pen_slug}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen_slug}` before the voucher expires without spending another claim code"
-                    );
-                }
-                return Err(err.into());
-            }
-        }
-    };
-
-    let next_dir_seq = rec.directory_seq.saturating_add(1).max(1);
-    let signed_dir = SignedDirectorySnapshot::sign(
-        &sk_owner,
-        rec.group_id,
-        genesis_state.owner_epoch(),
-        genesis_state.gmk_epoch(),
-        next_dir_seq,
-        &gmk,
-        &dir_snap,
-    )?;
-    let dir_cbor = signed_dir.to_canonical_cbor()?;
-    if let Err(err) = client
-        .put_directory(&rec.group_id, &sk_owner, &dir_cbor)
-        .await
-    {
-        if has_admission_voucher {
-            bail!(
-                "could not publish directory for pen '{effective_pen_slug}' to the registry: {err}\nPen '{effective_pen_slug}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen_slug}` without spending another claim code."
-            );
-        }
-        return Err(err.into());
-    }
-
-    let effective_relays = if !rec.owner_signed_relay_urls.is_empty() {
-        let mut pinned = rec.owner_signed_relay_urls.clone();
-        apply_pinned_relay_hint(&mut pinned, &pinned_relay_url);
-        pinned
-    } else {
-        let mut reg_relays =
-            parse_and_validate_relays(&allowed_relay_urls, ctx.allow_insecure_http)?;
-        if reg_relays.is_empty() {
-            rec.allowed_relay_urls.clone()
-        } else {
-            apply_pinned_relay_hint(&mut reg_relays, &pinned_relay_url);
-            reg_relays
-        }
-    };
-
-    let voucher_tier = admission_voucher.as_ref().map(|v| v.tier.clone());
-    let slug_for_store = effective_pen_slug.clone();
-    let reg_for_store = target_registry.clone();
-    let relays_for_store = effective_relays.clone();
-    let binding_for_store = pen_slug_binding;
-    let voucher_for_store = admission_voucher;
-    let dir_for_store = dir_snap;
-
-    store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.pen_slug = slug_for_store;
-        updated_rec.registry_url = reg_for_store;
-        updated_rec.allowed_relay_urls = relays_for_store;
-        updated_rec.pen_slug_binding = Some(binding_for_store);
-        updated_rec.admission_voucher = voucher_for_store;
-        updated_rec.directory = Some(dir_for_store);
-        updated_rec.directory_seq = next_dir_seq;
-        Ok(())
-    })?;
-
-    let relay_strings: Vec<String> = effective_relays
-        .iter()
-        .map(canonical_relay_url_str)
-        .collect();
     if ctx.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "group_id": rec.group_id.to_hex(),
-                "genesis_hash": rec.genesis_hash.to_hex(),
-                "pen": effective_pen_slug,
-                "pen_slug": effective_pen_slug,
-                "plan_tier": plan_tier,
-                "voucher_tier": voucher_tier,
-                "registry_url": target_registry.to_string(),
-                "allowed_relay_urls": relay_strings,
-                "dir_seq": next_dir_seq,
+                "group_id": out.group_id.to_hex(),
+                "genesis_hash": out.genesis_hash.to_hex(),
+                "pen": out.pen_slug,
+                "pen_slug": out.pen_slug,
+                "plan_tier": out.plan_tier,
+                "voucher_tier": out.voucher_tier,
+                "registry_url": out.registry_url.to_string(),
+                "allowed_relay_urls": out.allowed_relay_urls,
+                "dir_seq": out.dir_seq,
                 "registry_synced": true,
-                "has_admission_voucher": has_admission_voucher,
+                "has_admission_voucher": out.has_admission_voucher,
             }))?
         );
     } else if ctx.verbose {
         println!(
-            "Registered pen '{effective_pen_slug}' (GroupID: {}) on {} (plan_tier={}, dir_seq={next_dir_seq}).",
-            rec.group_id.to_hex(),
-            target_registry,
-            plan_tier
+            "Registered pen '{}' (GroupID: {}) on {} (plan_tier={}, dir_seq={}).",
+            out.pen_slug,
+            out.group_id.to_hex(),
+            out.registry_url,
+            out.plan_tier,
+            out.dir_seq,
         );
     } else {
         println!(
-            "Registered pen '{}' on {} (plan: {plan_tier}).",
-            sanitize_cli_display(&effective_pen_slug),
-            target_registry,
+            "Registered pen '{}' on {} (plan: {}).",
+            sanitize_cli_display(&out.pen_slug),
+            out.registry_url,
+            out.plan_tier,
         );
     }
     Ok(())

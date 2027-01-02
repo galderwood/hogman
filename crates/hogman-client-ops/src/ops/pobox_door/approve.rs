@@ -10,15 +10,14 @@ use hogman_dag::pobox::{
     POBOX_VERSION, SignedMailPayload, open_owner_mail, seal_owner_mail,
 };
 use hogman_dag::{
-    AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey,
-    Ed25519SecretKey, Ed25519Signature, GrantId, GroupId, HybridKemPublicKey, IssueCertGrantOp,
-    LogOp, MEMBER_ID_LEN, MemberProfile, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
-    normalize_and_validate_device_name, normalize_member_handle, normalize_member_handle_for_write,
-    sign_acme_root_grant, wrap_gmk,
+    AddDeviceOp, AuthorityState, CERT_GRANT_NO_EXPIRY_UNIX, CanonicalCbor, DirectorySnapshot,
+    Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, GrantId, GroupId, HybridKemPublicKey,
+    IssueCertGrantOp, LogOp, MEMBER_ID_LEN, MemberProfile, PROTOCOL_VERSION, SigAlg,
+    UnsignedLogEntry, normalize_and_validate_device_name, normalize_member_handle,
+    normalize_member_handle_for_write, sign_acme_root_grant, wrap_gmk,
 };
 use serde::Serialize;
 
-use crate::ops::cert_grants::AUTO_SERVER_CERT_GRANT_TTL_DAYS;
 use crate::ops::directory::{
     HydratedDirectory, generate_unique_member_id, load_or_hydrate_directory,
     publish_directory_with_state, reconcile_retired_handles_with_state,
@@ -198,10 +197,7 @@ async fn commit_pobox_add_device(
 
     if is_host {
         let grant_id = GrantId::generate()?;
-        let now_unix = unix_now_secs();
-        let expires_at_unix = now_unix
-            .checked_add(AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400))
-            .ok_or_else(|| anyhow::anyhow!("host certificate grant expiry timestamp overflow"))?;
+        let expires_at_unix = CERT_GRANT_NO_EXPIRY_UNIX;
         let ns1_grant_sig = sign_acme_root_grant(
             sk_owner,
             &group_id,

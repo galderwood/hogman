@@ -23,7 +23,7 @@ use crate::state::{
 };
 
 use super::resolve::resolve_host_device_selector;
-use super::share_resolve::active_cert_grant_expiry_for_scope;
+use super::share_resolve::has_active_cert_grant_for_scope;
 use super::sync::{
     decrypt_latest_directory, map_canonical_cbor_upgrade_error, sync_owner_log_or_local,
 };
@@ -224,7 +224,7 @@ pub async fn set_pen_relays(
         load_or_hydrate_directory(store, hot, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
     dir.allowed_relay_urls = dir_relay_urls.clone();
-    let published = publish_directory_with_state_inner(
+    let published = Box::pin(publish_directory_with_state_inner(
         store,
         hot,
         owner,
@@ -234,7 +234,7 @@ pub async fn set_pen_relays(
         dir,
         hydrated.dir_seq,
         true,
-    )
+    ))
     .await?;
 
     Ok(SetPenRelaysOutcome {
@@ -259,7 +259,7 @@ pub(crate) async fn publish_directory_with_state(
     snapshot: DirectorySnapshot,
     min_base_dir_seq: u64,
 ) -> anyhow::Result<PublishDirectoryOutcome> {
-    publish_directory_with_state_inner(
+    Box::pin(publish_directory_with_state_inner(
         store,
         hot,
         owner,
@@ -269,7 +269,7 @@ pub(crate) async fn publish_directory_with_state(
         snapshot,
         min_base_dir_seq,
         false,
-    )
+    ))
     .await
 }
 
@@ -429,6 +429,13 @@ async fn publish_directory_with_state_inner(
         |_validated_rec, _root_dir| Ok(()),
     )?;
     let pen_slug = persisted.pen_slug;
+
+    if let Some(client) = client_opt {
+        let _ = super::cert_grants::migrate_legacy_finite_cert_grants_best_effort_ref(
+            store, state, client, sk_owner,
+        )
+        .await;
+    }
 
     Ok(PublishDirectoryOutcome {
         group_id,
@@ -652,8 +659,7 @@ pub async fn assign_share(
         .get_pen(&rec.group_id)
         .is_some_and(|r| r.orphaned_share_slugs.contains(&scope_key));
     let has_active_cert_grant =
-        active_cert_grant_expiry_for_scope(&state, &target.device_pubkey, unix_now_secs())
-            .is_some();
+        has_active_cert_grant_for_scope(&state, &target.device_pubkey);
 
     let published = upsert_directory_share_with_state(
         store,

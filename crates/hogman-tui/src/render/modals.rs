@@ -292,7 +292,7 @@ fn build_modal_spec<'a>(modal: &'a ModalState, theme: &Theme, debouncing: bool) 
             let (role_str, role_style) = if *is_owner_handle_collision {
                 ("[!OWN] OWNER-HANDLE collision (host forced OFF; Step 2 OWNER-HANDLE)", theme.err_text())
             } else if *client_only {
-                ("client-only (--client-only; Tab to enable hosting)", theme.base())
+                ("client-only (Tab to enable hosting)", theme.base())
             } else if *wants_host || *door_kind == DoorKind::AddOwnDevice {
                 ("desktop (hosting enabled; Tab for client-only)", theme.bright())
             } else {
@@ -635,12 +635,10 @@ fn build_modal_spec<'a>(modal: &'a ModalState, theme: &Theme, debouncing: bool) 
         .error(error.as_deref()),
         ModalState::ComposeMessage {
             pen_slug,
-            is_owner,
             mode,
             active_field,
             recipient,
             body: msg_body,
-            pinned,
             error,
         } => {
             let safe_pen = sanitize_single_line(pen_slug);
@@ -662,10 +660,6 @@ fn build_modal_spec<'a>(modal: &'a ModalState, theme: &Theme, debouncing: bool) 
                     let rec_active = *active_field == ComposeField::Recipient;
                     spec.input("To (@handle): ", recipient, field_style(rec_active), rec_active)
                 }
-                ComposeMode::Shout if *is_owner => spec.text(
-                    format!("[{}] Pin announcement (--pin)  (Ctrl-P)", if *pinned { "x" } else { " " }),
-                    if *pinned { theme.warn() } else { theme.dim() },
-                ),
                 ComposeMode::Shout => spec.text(format!("To: #{safe_pen} (all pen members)"), theme.dim()),
             };
             let body_active = *mode == ComposeMode::Shout || *active_field == ComposeField::Body;

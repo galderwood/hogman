@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
+use hogman_net::direct::PathId;
 use hogman_net::transport::{NetRecvStream, NetSendStream};
 use hyper::body::Incoming;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -43,6 +44,44 @@ impl RecvStopHandle {
     }
 }
 
+/// Side-handle for mutating the QUIC send stream affinity (`Sticky(path_id)` / `Block`)
+/// of a [`CancellableIrohBiStream`] without ever cloning `noq::SendStream` (whose `Drop`
+/// calls `finish()`). Holds only a `Weak` reference so `CancellableIrohBiStream` remains
+/// the sole strong owner of `NetSendStream`.
+#[derive(Clone)]
+pub(crate) struct SendAffinityHandle {
+    pin_fn: Arc<dyn Fn(PathId) -> hogman_net::Result<()> + Send + Sync>,
+    block_fn: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl fmt::Debug for SendAffinityHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendAffinityHandle").finish_non_exhaustive()
+    }
+}
+
+impl SendAffinityHandle {
+    #[cfg(test)]
+    pub(crate) fn new<P, B>(pin_fn: P, block_fn: B) -> Self
+    where
+        P: Fn(PathId) -> hogman_net::Result<()> + Send + Sync + 'static,
+        B: Fn() + Send + Sync + 'static,
+    {
+        Self {
+            pin_fn: Arc::new(pin_fn),
+            block_fn: Arc::new(block_fn),
+        }
+    }
+
+    pub(crate) fn pin_to_path(&self, path_id: PathId) -> hogman_net::Result<()> {
+        (self.pin_fn)(path_id)
+    }
+
+    pub(crate) fn block(&self) {
+        (self.block_fn)();
+    }
+}
+
 /// Trait allowing [`CancellableStream`] to signal transport-level stream reset/stop
 /// immediately upon revocation.
 pub trait StreamResetHook: Send + Sync + 'static {
@@ -53,7 +92,7 @@ pub trait StreamResetHook: Send + Sync + 'static {
 /// directly to a [`CancellationToken`] so revocation immediately calls
 /// `send.reset(code)` and `recv.stop(code)`.
 pub struct CancellableIrohBiStream {
-    send: NetSendStream,
+    send: Arc<Mutex<NetSendStream>>,
     recv: Arc<Mutex<NetRecvStream>>,
     cancel: CancellationToken,
     reset_code: Arc<AtomicU32>,
@@ -81,7 +120,7 @@ impl CancellableIrohBiStream {
         reset_code: u32,
     ) -> Self {
         Self {
-            send,
+            send: Arc::new(Mutex::new(send)),
             recv: Arc::new(Mutex::new(recv)),
             cancel,
             reset_code: Arc::new(AtomicU32::new(reset_code)),
@@ -120,10 +159,35 @@ impl CancellableIrohBiStream {
         })
     }
 
+    /// Returns a weak side-handle for pinning (`Sticky(path_id)`) or blocking (`Block`) the
+    /// underlying QUIC send stream without cloning `noq::SendStream` or extending its lifetime.
+    pub(crate) fn send_affinity_handle(&self) -> SendAffinityHandle {
+        let send_for_pin = Arc::downgrade(&self.send);
+        let send_for_block = Arc::downgrade(&self.send);
+        SendAffinityHandle {
+            pin_fn: Arc::new(move |path_id| {
+                let Some(send) = send_for_pin.upgrade() else {
+                    return Err(hogman_net::NetError::Closed);
+                };
+                let guard = send.lock().unwrap_or_else(|e| e.into_inner());
+                guard.pin_to_path(path_id)
+            }),
+            block_fn: Arc::new(move || {
+                if let Some(send) = send_for_block.upgrade() {
+                    let guard = send.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = guard.block_sending();
+                }
+            }),
+        }
+    }
+
     fn trigger_reset(&mut self) {
         if !self.reset_fired.swap(true, Ordering::AcqRel) {
             let code = self.reset_code.load(Ordering::Acquire);
-            let _ = self.send.reset(code);
+            {
+                let mut guard = self.send.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.reset(code);
+            }
             if !self.recv_stopped.swap(true, Ordering::AcqRel) {
                 let mut guard = self.recv.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = guard.stop(code);
@@ -181,7 +245,8 @@ impl AsyncWrite for CancellableIrohBiStream {
                 "stream revoked",
             )));
         }
-        Pin::new(&mut self.send).poll_write(cx, buf)
+        let mut guard = self.send.lock().unwrap_or_else(|e| e.into_inner());
+        Pin::new(&mut *guard).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -192,7 +257,8 @@ impl AsyncWrite for CancellableIrohBiStream {
                 "stream revoked",
             )));
         }
-        Pin::new(&mut self.send).poll_flush(cx)
+        let mut guard = self.send.lock().unwrap_or_else(|e| e.into_inner());
+        Pin::new(&mut *guard).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -203,7 +269,8 @@ impl AsyncWrite for CancellableIrohBiStream {
                 "stream revoked",
             )));
         }
-        Pin::new(&mut self.send).poll_shutdown(cx)
+        let mut guard = self.send.lock().unwrap_or_else(|e| e.into_inner());
+        Pin::new(&mut *guard).poll_shutdown(cx)
     }
 }
 

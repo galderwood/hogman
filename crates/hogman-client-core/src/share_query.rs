@@ -45,7 +45,6 @@ pub struct ResolvedShareRoute {
     pub display_name: String,
     pub kind: HostShareKind,
     pub host_pubkey: Ed25519PublicKey,
-    pub grant_expires_at_unix: i64,
     pub from_owner_directory: bool,
     pub has_verified_host_metadata: bool,
 }
@@ -126,25 +125,19 @@ pub fn host_add_seq(state: &AuthorityState, host_pk: &Ed25519PublicKey) -> u64 {
     u64::MAX
 }
 
-/// Returns the latest expiry timestamp among all active, non-revoked, non-expired Layer-0
-/// `CertGrant`s held by `host_pk`.
-pub fn active_cert_grant_expiry_for_scope(
+/// Returns `true` iff `host_pk` currently holds at least one active, non-revoked,
+/// current-epoch Layer-0 `CertGrant` in a non-frozen, non-pending-delete pen
+/// (D-135 Design A: grants last until revoked; wall-clock expiry is not checked).
+pub fn has_active_cert_grant_for_scope(
     state: &AuthorityState,
     host_pk: &Ed25519PublicKey,
-    now_unix: i64,
-) -> Option<i64> {
+) -> bool {
     if state.is_frozen() || state.is_pending_delete() || !state.is_host_active(host_pk) {
-        return None;
+        return false;
     }
-    let mut best_expiry: Option<i64> = None;
-    for (_, grant) in state.effective_active_grants() {
-        if grant.host_pubkey != *host_pk || grant.expires_at_unix <= now_unix {
-            continue;
-        }
-        best_expiry =
-            Some(best_expiry.map_or(grant.expires_at_unix, |e| e.max(grant.expires_at_unix)));
-    }
-    best_expiry
+    state
+        .effective_active_grants()
+        .any(|(_, grant)| grant.host_pubkey == *host_pk && grant.expires_at_unix > 0)
 }
 
 /// Formats a compact human-readable host label (`@handle/device [XXXX-XXXX]` or `[XXXX-XXXX]`)
@@ -162,7 +155,7 @@ pub fn format_host_label_for_tofu(rec: &PenClientRecord, host_pk: &Ed25519Public
 pub fn detect_share_slug_conflicts(
     state: &AuthorityState,
     rec: &PenClientRecord,
-    now_unix: i64,
+    _now_unix: i64,
 ) -> Vec<ShareSlugConflict> {
     if state.is_frozen()
         || state.is_pending_delete()
@@ -194,7 +187,7 @@ pub fn detect_share_slug_conflicts(
             {
                 continue;
             }
-            if active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).is_none() {
+            if !has_active_cert_grant_for_scope(state, &host_pk) {
                 continue;
             }
             let scope_key = canonical_share_scope_key(&entry.slug);
@@ -257,7 +250,7 @@ pub fn detect_share_slug_conflicts(
 /// and `share list`:
 ///
 /// 1. `state.is_host_active(&host_pubkey)`
-/// 2. Active non-expired, non-revoked Layer-0 `CertGrant`
+/// 2. Active, non-revoked, current-epoch Layer-0 `CertGrant` (D-135 Design A: lasts until revoked)
 /// 3. Exact host ownership matching Owner `DirectorySnapshot` (always takes precedence) OR
 ///    anti-hijack pinned `SignedHostShares` host (NEVER routing to another host that merely
 ///    holds a valid cert for that slug, failing closed on multi-host unpinned slug collisions
@@ -266,7 +259,7 @@ pub fn detect_share_slug_conflicts(
 pub fn resolve_effective_pen_shares(
     state: &AuthorityState,
     rec: &PenClientRecord,
-    now_unix: i64,
+    _now_unix: i64,
 ) -> Vec<ResolvedShareRoute> {
     if state.is_frozen()
         || state.is_pending_delete()
@@ -318,11 +311,9 @@ pub fn resolve_effective_pen_shares(
                 None => (HostShareKind::Web, false),
             };
 
-            let Some(grant_expires_at_unix) =
-                active_cert_grant_expiry_for_scope(state, &def.host_pubkey, now_unix)
-            else {
+            if !has_active_cert_grant_for_scope(state, &def.host_pubkey) {
                 continue;
-            };
+            }
 
             resolved.insert(
                 scope_key.clone(),
@@ -334,7 +325,6 @@ pub fn resolve_effective_pen_shares(
                     display_name: def.display_name.clone(),
                     kind,
                     host_pubkey: def.host_pubkey,
-                    grant_expires_at_unix,
                     from_owner_directory: true,
                     has_verified_host_metadata,
                 },
@@ -363,7 +353,7 @@ pub fn resolve_effective_pen_shares(
             {
                 continue;
             }
-            if active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).is_none() {
+            if !has_active_cert_grant_for_scope(state, &host_pk) {
                 continue;
             }
             unpinned_advertisers
@@ -431,11 +421,9 @@ pub fn resolve_effective_pen_shares(
                 continue;
             }
 
-            let Some(grant_expires_at_unix) =
-                active_cert_grant_expiry_for_scope(state, &host_pk, now_unix)
-            else {
+            if !has_active_cert_grant_for_scope(state, &host_pk) {
                 continue;
-            };
+            }
 
             let Ok(label) = ShareLabel::new(&entry.slug, &rec.pen_slug) else {
                 continue;
@@ -457,7 +445,6 @@ pub fn resolve_effective_pen_shares(
                         .unwrap_or_else(|| entry.slug.clone()),
                     kind: entry.kind,
                     host_pubkey: host_pk,
-                    grant_expires_at_unix,
                     from_owner_directory: false,
                     has_verified_host_metadata: true,
                 },

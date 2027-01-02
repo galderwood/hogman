@@ -9,6 +9,17 @@ use crate::crypto::{Ed25519PublicKey, EntryHash};
 use crate::log::{CheckpointBlob, LogOp, SignedLogEntry};
 use crate::{DagError, Result};
 
+enum ColdStartAnchor<'a> {
+    GenesisPin {
+        expected_genesis_hash: &'a EntryHash,
+        expected_genesis_pk_owner: &'a Ed25519PublicKey,
+        min_owner_epoch: u64,
+    },
+    RecoveryKey {
+        expected_pk_recovery: &'a Ed25519PublicKey,
+    },
+}
+
 impl AuthorityState {
     /// Reconstructs a pen's authority state from a complete Genesis-anchored key-rotation
     /// `spine` (`spine[0]` MUST be `Genesis` with `seq = 1` and deterministic `group_id`),
@@ -63,20 +74,124 @@ impl AuthorityState {
         Self::from_spine_and_checkpoint_inner(
             spine,
             checkpoint_pair,
-            (
+            ColdStartAnchor::GenesisPin {
                 expected_genesis_hash,
                 expected_genesis_pk_owner,
                 min_owner_epoch,
-            ),
+            },
             tail_entries,
             verifier,
         )
     }
 
+    /// Reconstructs a pen's full [`AuthorityState`] from `seq = 1` (`Genesis`) through spine,
+    /// optional latest verified `EmitCheckpoint` + [`CheckpointBlob`], and `tail_entries` for
+    /// blank-machine recovery anchored strictly on `expected_pk_recovery` (`D-134`):
+    ///
+    /// - Enforces deterministic Genesis `group_id == GenesisOp::deterministic_group_id(&pk_owner, &pk_recovery)`.
+    /// - Verifies `state.pk_recovery() == *expected_pk_recovery`.
+    /// - When `state.recovery_epoch() == 1`, verifies `state.genesis_pk_recovery() == *expected_pk_recovery`
+    ///   (and when `recovery_epoch >= 2`, the verified dual-signed `RotateRecoveryKey` spine chain
+    ///   cryptographically links Genesis to `state.pk_recovery()`).
+    pub fn from_spine_and_checkpoint_for_recovery(
+        spine: &[SignedLogEntry],
+        checkpoint: Option<&SignedLogEntry>,
+        checkpoint_blob: Option<&CheckpointBlob>,
+        expected_pk_recovery: &Ed25519PublicKey,
+        tail_entries: &[(SignedLogEntry, Option<CheckpointBlob>)],
+    ) -> Result<Self> {
+        Self::from_spine_and_checkpoint_for_recovery_with_verifier(
+            spine,
+            checkpoint,
+            checkpoint_blob,
+            expected_pk_recovery,
+            tail_entries,
+            &StrictV2Verifier,
+        )
+    }
+
+    /// Same as [`Self::from_spine_and_checkpoint_for_recovery`] using a custom [`EntryVerifier`].
+    pub fn from_spine_and_checkpoint_for_recovery_with_verifier(
+        spine: &[SignedLogEntry],
+        checkpoint: Option<&SignedLogEntry>,
+        checkpoint_blob: Option<&CheckpointBlob>,
+        expected_pk_recovery: &Ed25519PublicKey,
+        tail_entries: &[(SignedLogEntry, Option<CheckpointBlob>)],
+        verifier: &dyn EntryVerifier,
+    ) -> Result<Self> {
+        let checkpoint_pair = match (checkpoint, checkpoint_blob) {
+            (Some(entry), Some(blob)) => Some((entry, blob)),
+            (None, None) => None,
+            _ => {
+                return Err(DagError::InvalidLog(
+                    "checkpoint entry and checkpoint_blob must both be Some or both be None"
+                        .to_owned(),
+                ));
+            }
+        };
+        Self::from_spine_and_checkpoint_inner(
+            spine,
+            checkpoint_pair,
+            ColdStartAnchor::RecoveryKey {
+                expected_pk_recovery,
+            },
+            tail_entries,
+            verifier,
+        )
+    }
+
+    fn verify_cold_start_anchor(
+        &self,
+        anchor: &ColdStartAnchor<'_>,
+        verifier: &dyn EntryVerifier,
+    ) -> Result<()> {
+        match *anchor {
+            ColdStartAnchor::GenesisPin {
+                expected_genesis_hash,
+                expected_genesis_pk_owner,
+                min_owner_epoch,
+            } => {
+                self.verify_genesis_and_epoch_pin(
+                    expected_genesis_hash,
+                    expected_genesis_pk_owner,
+                    min_owner_epoch,
+                )?;
+                self.verify_latest_freshness_attestation_pinned(
+                    verifier.current_unix_secs(),
+                    min_owner_epoch,
+                    1,
+                )?;
+            }
+            ColdStartAnchor::RecoveryKey {
+                expected_pk_recovery,
+            } => {
+                if self.pk_recovery() != *expected_pk_recovery {
+                    return Err(DagError::Unauthorized(
+                        "active pk_recovery does not match expected recovery key".to_owned(),
+                    ));
+                }
+                if self.recovery_epoch() == 1 && self.genesis_pk_recovery() != *expected_pk_recovery
+                {
+                    return Err(DagError::Unauthorized(
+                        "Genesis pk_recovery does not match expected recovery key at recovery_epoch 1"
+                            .to_owned(),
+                    ));
+                }
+                self.verify_latest_freshness_attestation_pinned(
+                    verifier.current_unix_secs(),
+                    1,
+                    1,
+                )?;
+            }
+        }
+        self.check_invariants()?;
+        Ok(())
+    }
+
     fn from_spine_and_checkpoint_inner(
         spine: &[SignedLogEntry],
         checkpoint: Option<(&SignedLogEntry, &CheckpointBlob)>,
-        pin: (&EntryHash, &Ed25519PublicKey, u64),
+        anchor: ColdStartAnchor<'_>,
         tail_entries: &[(SignedLogEntry, Option<CheckpointBlob>)],
         verifier: &dyn EntryVerifier,
     ) -> Result<Self> {
@@ -94,24 +209,36 @@ impl AuthorityState {
 
         // 1. Validate Genesis fully via the standard Genesis constructor (including deterministic group_id).
         let genesis_state = Self::from_genesis_with_verifier(genesis.clone(), verifier)?;
-        let (expected_genesis_hash, expected_genesis_pk_owner, min_owner_epoch) = pin;
-        if *expected_genesis_hash == EntryHash::ZERO {
-            return Err(DagError::Unauthorized(
-                "expected genesis_hash pin must be non-zero".to_owned(),
-            ));
-        }
-        expected_genesis_pk_owner.validate()?;
-        if genesis_state.genesis_hash() != *expected_genesis_hash {
-            return Err(DagError::Unauthorized(
-                "Genesis entry hash mismatch against pinned genesis_hash (possible fake-pen swap)"
-                    .to_owned(),
-            ));
-        }
-        if genesis_state.genesis_pk_owner() != *expected_genesis_pk_owner {
-            return Err(DagError::Unauthorized(
-                "Genesis pk_owner mismatch against pinned genesis_pk_owner (possible fake-pen swap)"
-                    .to_owned(),
-            ));
+        match anchor {
+            ColdStartAnchor::GenesisPin {
+                expected_genesis_hash,
+                expected_genesis_pk_owner,
+                ..
+            } => {
+                if *expected_genesis_hash == EntryHash::ZERO {
+                    return Err(DagError::Unauthorized(
+                        "expected genesis_hash pin must be non-zero".to_owned(),
+                    ));
+                }
+                expected_genesis_pk_owner.validate()?;
+                if genesis_state.genesis_hash() != *expected_genesis_hash {
+                    return Err(DagError::Unauthorized(
+                        "Genesis entry hash mismatch against pinned genesis_hash (possible fake-pen swap)"
+                            .to_owned(),
+                    ));
+                }
+                if genesis_state.genesis_pk_owner() != *expected_genesis_pk_owner {
+                    return Err(DagError::Unauthorized(
+                        "Genesis pk_owner mismatch against pinned genesis_pk_owner (possible fake-pen swap)"
+                            .to_owned(),
+                    ));
+                }
+            }
+            ColdStartAnchor::RecoveryKey {
+                expected_pk_recovery,
+            } => {
+                expected_pk_recovery.validate()?;
+            }
         }
 
         // Fast path when no checkpoint is provided: spine must be a contiguous key-rotation
@@ -156,17 +283,7 @@ impl AuthorityState {
                     verifier,
                 )?;
             }
-            state.verify_genesis_and_epoch_pin(
-                expected_genesis_hash,
-                expected_genesis_pk_owner,
-                min_owner_epoch,
-            )?;
-            state.verify_latest_freshness_attestation_pinned(
-                verifier.current_unix_secs(),
-                min_owner_epoch,
-                1,
-            )?;
-            state.check_invariants()?;
+            state.verify_cold_start_anchor(&anchor, verifier)?;
             return Ok(state);
         };
 
@@ -349,17 +466,178 @@ impl AuthorityState {
             state.apply_entry_with_verifier(tail_entry.clone(), tail_cp_blob.clone(), verifier)?;
         }
 
-        state.verify_genesis_and_epoch_pin(
-            expected_genesis_hash,
-            expected_genesis_pk_owner,
-            min_owner_epoch,
-        )?;
-        state.verify_latest_freshness_attestation_pinned(
-            verifier.current_unix_secs(),
-            min_owner_epoch,
-            1,
-        )?;
+        state.verify_cold_start_anchor(&anchor, verifier)?;
 
         Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{Ed25519SecretKey, GroupId};
+    use crate::test_support::DagFixture;
+
+    #[test]
+    fn recovery_cold_start_accepts_epoch1_uncompacted_and_compacted() {
+        let mut pen = DagFixture::new_pen("recfarm");
+        let genesis = pen.genesis_entry().clone();
+        let pk_rec = pen.rec_bundle.pk_recovery;
+        let e2_add = pen.add_device(true).entry;
+        let e3_add = pen.add_device(false).entry;
+
+        // Uncompacted (no checkpoint).
+        let uncompacted = AuthorityState::from_spine_and_checkpoint_for_recovery(
+            std::slice::from_ref(&genesis),
+            None,
+            None,
+            &pk_rec,
+            &[(e2_add, None), (e3_add, None)],
+        )
+        .expect("epoch-1 uncompacted recovery cold-start must succeed");
+        assert_eq!(uncompacted.group_id(), pen.group_id);
+        assert_eq!(uncompacted.head_seq(), pen.state.head_seq());
+        assert_eq!(uncompacted.head_hash(), pen.state.head_hash());
+        assert_eq!(uncompacted.recovery_epoch(), 1);
+        assert_eq!(uncompacted.pk_recovery(), pk_rec);
+        assert_eq!(uncompacted.genesis_pk_recovery(), pk_rec);
+
+        // Compacted (with EmitCheckpoint + post-checkpoint tail).
+        let (e4_cp, cp4_blob) = pen.emit_checkpoint();
+        let e5_tail = pen.add_device(false).entry;
+        let compacted = AuthorityState::from_spine_and_checkpoint_for_recovery(
+            &[genesis],
+            Some(&e4_cp),
+            Some(&cp4_blob),
+            &pk_rec,
+            &[(e5_tail, None)],
+        )
+        .expect("epoch-1 compacted recovery cold-start must succeed");
+        assert_eq!(compacted.group_id(), pen.group_id);
+        assert_eq!(compacted.head_seq(), pen.state.head_seq());
+        assert_eq!(compacted.head_hash(), pen.state.head_hash());
+        assert_eq!(compacted.pk_recovery(), pk_rec);
+    }
+
+    #[test]
+    fn recovery_cold_start_accepts_epoch2_rotated_recovery_key_pre_and_post_checkpoint() {
+        let mut pen = DagFixture::new_pen("recrot");
+        let genesis = pen.genesis_entry().clone();
+        let old_pk_rec = pen.rec_bundle.pk_recovery;
+        let _ = pen.add_device(true);
+        let (_prev_bundle, e3_rot_rec) = pen.rotate_recovery();
+        let new_pk_rec = pen.rec_bundle.pk_recovery;
+        assert_ne!(old_pk_rec, new_pk_rec);
+
+        // Pre-checkpoint RotateRecoveryKey in spine + EmitCheckpoint + tail.
+        let (e4_cp, cp4_blob) = pen.emit_checkpoint();
+        let e5_tail = pen.add_device(false).entry;
+        let restored = AuthorityState::from_spine_and_checkpoint_for_recovery(
+            &[genesis.clone(), e3_rot_rec.clone()],
+            Some(&e4_cp),
+            Some(&cp4_blob),
+            &new_pk_rec,
+            &[(e5_tail.clone(), None)],
+        )
+        .expect("epoch-2 rotated recovery key in spine must succeed");
+        assert_eq!(restored.recovery_epoch(), 2);
+        assert_eq!(restored.genesis_pk_recovery(), old_pk_rec);
+        assert_eq!(restored.pk_recovery(), new_pk_rec);
+        assert_eq!(restored.head_seq(), pen.state.head_seq());
+        assert_eq!(restored.head_hash(), pen.state.head_hash());
+
+        // Retired epoch-1 pk_recovery MUST be rejected!
+        let err_old = AuthorityState::from_spine_and_checkpoint_for_recovery(
+            &[genesis.clone(), e3_rot_rec.clone()],
+            Some(&e4_cp),
+            Some(&cp4_blob),
+            &old_pk_rec,
+            &[(e5_tail.clone(), None)],
+        )
+        .expect_err("retired epoch-1 pk_recovery must be rejected");
+        assert!(matches!(err_old, DagError::Unauthorized(_)));
+
+        // Post-checkpoint RotateRecoveryKey in tail (recovery_epoch = 3).
+        let (_prev_bundle2, e6_rot_rec3) = pen.rotate_recovery();
+        let pk_rec3 = pen.rec_bundle.pk_recovery;
+        let restored3 = AuthorityState::from_spine_and_checkpoint_for_recovery(
+            &[genesis, e3_rot_rec],
+            Some(&e4_cp),
+            Some(&cp4_blob),
+            &pk_rec3,
+            &[(e5_tail, None), (e6_rot_rec3, None)],
+        )
+        .expect("epoch-3 rotated recovery key in post-checkpoint tail must succeed");
+        assert_eq!(restored3.recovery_epoch(), 3);
+        assert_eq!(restored3.pk_recovery(), pk_rec3);
+        assert_eq!(restored3.head_seq(), pen.state.head_seq());
+    }
+
+    #[test]
+    fn recovery_cold_start_rejects_wrong_pk_recovery_and_tampered_genesis_or_checkpoint() {
+        let mut pen = DagFixture::new_pen("rectamper");
+        let genesis = pen.genesis_entry().clone();
+        let pk_rec = pen.rec_bundle.pk_recovery;
+        let _ = pen.add_device(true);
+        let (e3_cp, cp3_blob) = pen.emit_checkpoint();
+        let e4_tail = pen.add_device(false).entry;
+
+        // 1. Wrong expected_pk_recovery rejected.
+        let wrong_pk = Ed25519SecretKey::generate().unwrap().public_key();
+        let err_wrong = AuthorityState::from_spine_and_checkpoint_for_recovery(
+            std::slice::from_ref(&genesis),
+            Some(&e3_cp),
+            Some(&cp3_blob),
+            &wrong_pk,
+            &[(e4_tail.clone(), None)],
+        )
+        .expect_err("wrong pk_recovery must be rejected");
+        assert!(matches!(err_wrong, DagError::Unauthorized(_)));
+
+        // 2. Tampered Genesis (non-deterministic group_id re-signed by owner) rejected.
+        let mut bad_gen_body = genesis.body.clone();
+        bad_gen_body.group_id = GroupId([0x77; 32]);
+        let bad_gen = bad_gen_body.sign(&pen.owner_sk).unwrap();
+        let err_gen = AuthorityState::from_spine_and_checkpoint_for_recovery(
+            &[bad_gen],
+            Some(&e3_cp),
+            Some(&cp3_blob),
+            &pk_rec,
+            &[(e4_tail.clone(), None)],
+        )
+        .expect_err("tampered Genesis group_id must be rejected");
+        assert!(matches!(err_gen, DagError::InvalidLog(_)));
+
+        // 3. Tampered CheckpointBlob (altered field failing blob_hash commitment) rejected.
+        let mut bad_blob = cp3_blob.clone();
+        bad_blob.gmk_epoch += 1;
+        let err_cp = AuthorityState::from_spine_and_checkpoint_for_recovery(
+            std::slice::from_ref(&genesis),
+            Some(&e3_cp),
+            Some(&bad_blob),
+            &pk_rec,
+            &[(e4_tail.clone(), None)],
+        )
+        .expect_err("tampered CheckpointBlob must be rejected");
+        assert!(matches!(err_cp, DagError::InvalidLog(_)));
+
+        // 4. Tampered CheckpointBlob with altered pk_recovery re-committed by malicious owner
+        //    entry MUST STILL fail closed against verified Genesis spine!
+        let mut swapped_blob = cp3_blob.clone();
+        swapped_blob.pk_recovery = wrong_pk;
+        let mut bad_cp_body = e3_cp.body.clone();
+        bad_cp_body.op = LogOp::EmitCheckpoint(crate::log::EmitCheckpointOp {
+            checkpoint_blob_hash: swapped_blob.blob_hash().unwrap(),
+        });
+        let bad_cp_entry = bad_cp_body.sign(&pen.owner_sk).unwrap();
+        let err_swap = AuthorityState::from_spine_and_checkpoint_for_recovery(
+            &[genesis],
+            Some(&bad_cp_entry),
+            Some(&swapped_blob),
+            &wrong_pk,
+            &[],
+        )
+        .expect_err("checkpoint claiming swapped pk_recovery without RotateRecoveryKey spine must fail");
+        assert!(matches!(err_swap, DagError::InvalidLog(_)));
     }
 }

@@ -193,9 +193,7 @@ fn sample_populated_state() -> TuiState {
                         fingerprint: "AAAA-AAAA-AAAA-AAAA".to_owned(),
                         is_this_device: true,
                         is_owner_handle: true,
-                        active_cert_grant_expires_at_unix: Some(
-                            crate::ops::unix_now_secs() + 80 * 86_400,
-                        ),
+                        has_active_cert_grant: true,
                         share_count: 1,
                         stream_service_count: 0,
                     },
@@ -207,7 +205,7 @@ fn sample_populated_state() -> TuiState {
                         fingerprint: "CCCC-CCCC-CCCC-CCCC".to_owned(),
                         is_this_device: false,
                         is_owner_handle: true,
-                        active_cert_grant_expires_at_unix: None,
+                        has_active_cert_grant: false,
                         share_count: 0,
                         stream_service_count: 0,
                     },
@@ -219,9 +217,7 @@ fn sample_populated_state() -> TuiState {
                         fingerprint: "BBBB-BBBB-BBBB-BBBB".to_owned(),
                         is_this_device: false,
                         is_owner_handle: false,
-                        active_cert_grant_expires_at_unix: Some(
-                            crate::ops::unix_now_secs() + 70 * 86_400,
-                        ),
+                        has_active_cert_grant: true,
                         share_count: 2,
                         stream_service_count: 0,
                     },
@@ -233,7 +229,7 @@ fn sample_populated_state() -> TuiState {
                         fingerprint: "DDDD-DDDD-DDDD-DDDD".to_owned(),
                         is_this_device: false,
                         is_owner_handle: false,
-                        active_cert_grant_expires_at_unix: None,
+                        has_active_cert_grant: false,
                         share_count: 0,
                         stream_service_count: 0,
                     },
@@ -286,7 +282,6 @@ fn sample_populated_state() -> TuiState {
                     },
                 ],
                 pobox_envelopes: Vec::new(),
-                expiring_cert_grants: Vec::new(),
             }],
             applied_mutations: Vec::new(),
             warnings: Vec::new(),
@@ -330,13 +325,12 @@ fn sample_multi_pen_state() -> TuiState {
             fingerprint: "AAAA-1111-2222-3333".to_owned(),
             is_this_device: true,
             is_owner_handle: is_owner,
-            active_cert_grant_expires_at_unix: None,
+            has_active_cert_grant: false,
             share_count: 0,
             stream_service_count: 0,
         }],
         shares: Vec::new(),
         pobox_envelopes: Vec::new(),
-        expiring_cert_grants: Vec::new(),
     };
     let snapshot = TuiSnapshot {
         dashboard: AdminDashboardSnapshot {
@@ -1467,12 +1461,10 @@ fn n3_modal_input_4kib_cap_single_warning_and_paste_guards() {
     state.open_modal_at(
         ModalState::ComposeMessage {
             pen_slug: "homepen".to_owned(),
-            is_owner: true,
             mode: ComposeMode::Shout,
             active_field: super::state::ComposeField::Body,
             recipient: ModalInput::default(),
             body: ModalInput::default(),
-            pinned: false,
             error: None,
         },
         now,
@@ -1970,8 +1962,11 @@ fn messages_tab_renders_shouts_dms_and_metadata_only_secrets_and_agents() {
     state.set_right_tab(RightTab::Messages);
 
     // By default (`show_app_envelopes == false`), custom app rows are hidden from Messages.
+    // Legacy `pinned: true` shouts render cleanly in the normal shout stream without a `[PIN]` banner.
     let rendered_default = buffer_text(&render_to_terminal(120, 36, &state, &theme));
-    assert!(rendered_default.contains("[PIN #4] @alice: Maintenance window at 22:00 UTC"));
+    assert!(rendered_default.contains("SHOUT   @alice: Maintenance window at 22:00 UTC"));
+    assert!(!rendered_default.contains("[PIN #4]"));
+    assert!(!rendered_default.contains("[PIN]"));
     assert!(rendered_default.contains("DM <-   @bob: NAS backup finished"));
     assert!(!rendered_default.contains("read-secret"));
     assert!(!rendered_default.contains("[APP hogman.send cafebabe]"));
@@ -1983,7 +1978,7 @@ fn messages_tab_renders_shouts_dms_and_metadata_only_secrets_and_agents() {
     assert!(rendered.contains("never rendered raw"));
 
     // Compose modal: `m` from [2] Members pre-fills selected `@handle`; Ctrl-T toggles DM/Shout;
-    // Ctrl-P toggles `--pin` ONLY for owners!
+    // shout compose shows no `--pin` option and Ctrl-P is ignored for both owners and members (`T-64`).
     state.focus = FocusPanel::Members;
     let _ = press(&mut state, KeyCode::Char('j'), now); // @bob (collapsed member row)
     let _ = press(&mut state, KeyCode::Char('m'), now);
@@ -2002,6 +1997,10 @@ fn messages_tab_renders_shouts_dms_and_metadata_only_secrets_and_agents() {
         KeyEventKind::Press,
         now,
     );
+    let modal_rendered = buffer_text(&render_to_terminal(120, 36, &state, &theme));
+    assert!(modal_rendered.contains("To: #homepen (all pen members)"));
+    assert!(!modal_rendered.contains("--pin"));
+    assert!(!modal_rendered.contains("Ctrl-P"));
     let _ = handle_key_event_at(
         &mut state,
         KeyCode::Char('p'),
@@ -2009,17 +2008,16 @@ fn messages_tab_renders_shouts_dms_and_metadata_only_secrets_and_agents() {
         KeyEventKind::Press,
         now,
     );
-    type_str(&mut state, "Pinned update", now);
+    type_str(&mut state, "Cluster update", now);
     assert_eq!(
         press(&mut state, KeyCode::Enter, now),
         KeyAction::SendShout {
             pen_slug: "homepen".to_owned(),
-            body: "Pinned update".to_owned(),
-            pinned: true,
+            body: "Cluster update".to_owned(),
         }
     );
 
-    // Non-owner cannot toggle `--pin` via Ctrl-P.
+    // Non-owner shout compose also emits plain `SendShout`.
     let mut mem_state = sample_multi_pen_state();
     mem_state.select_pen("pen-b");
     let _ = press(&mut mem_state, KeyCode::Char('s'), now);
@@ -2036,7 +2034,6 @@ fn messages_tab_renders_shouts_dms_and_metadata_only_secrets_and_agents() {
         KeyAction::SendShout {
             pen_slug: "pen-b".to_owned(),
             body: "Hello pen".to_owned(),
-            pinned: false,
         }
     );
 }
@@ -2826,7 +2823,7 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
         other => panic!("expected OwnerDeviceAdd, got {other:?}"),
     };
 
-    // 6. Owner approves `OwnerDeviceAdd` -> commits Layer-0 AddDevice(is_host=true) + 90d CertGrant & acks owner envelope!
+    // 6. Owner approves `OwnerDeviceAdd` -> commits Layer-0 AddDevice(is_host=true) + CertGrant & acks owner envelope!
     let appr_rep = execute_approval_action(
         owner_ctx,
         ApprovalAction::OwnerDeviceAdd {
@@ -3302,20 +3299,19 @@ async fn vt100_pobox_dm_and_shout_executors_surface_results_and_sync_inbox() {
         owner_unlock_cache: std::sync::Arc::new(crate::client_state::OwnerUnlockCache::new()),
     };
 
-    // 1. Owner posts pinned shout -> succeeds and syncs straight into local `inbox.json`.
+    // 1. Owner posts shout -> succeeds (`pinned == false`) and syncs straight into local envelopes.
     let shout_rep = execute_send_shout(
         owner_ctx.clone(),
         "farm".to_owned(),
         "Welcome to the farm!".to_owned(),
-        true,
     )
     .await;
     assert!(
         shout_rep
             .logs
             .iter()
-            .any(|(lvl, m)| *lvl == LogLevel::Ok && m.contains("pinned shout")),
-        "expected pinned shout Ok log: {:?}",
+            .any(|(lvl, m)| *lvl == LogLevel::Ok && m.contains("Posted shout #")),
+        "expected shout Ok log: {:?}",
         shout_rep.logs
     );
 
@@ -3323,23 +3319,24 @@ async fn vt100_pobox_dm_and_shout_executors_surface_results_and_sync_inbox() {
     let msgs = &snap_after_shout.dashboard.pens[0].pobox_envelopes;
     assert!(
         msgs.iter()
-            .any(|m| m.pinned && m.body_text.as_deref() == Some("Welcome to the farm!")),
-        "single-pass snapshot must read pinned shout from local envelopes: {msgs:?}"
+            .any(|m| !m.pinned && m.body_text.as_deref() == Some("Welcome to the farm!")),
+        "single-pass snapshot must read shout from local envelopes: {msgs:?}"
     );
 
-    // 2. Non-owner attempting pinned shout fails closed!
-    let bad_pin = execute_send_shout(
+    // 2. Non-owner member posts shout -> succeeds cleanly without owner signing key!
+    let member_shout = execute_send_shout(
         member_ctx.clone(),
         "farm".to_owned(),
-        "Unauthorized pin".to_owned(),
-        true,
+        "Hello from member".to_owned(),
     )
     .await;
     assert!(
-        bad_pin
+        member_shout
             .logs
             .iter()
-            .any(|(lvl, m)| *lvl == LogLevel::Error && m.contains("owner signing key"))
+            .any(|(lvl, m)| *lvl == LogLevel::Ok && m.contains("Posted shout #")),
+        "expected member shout Ok log: {:?}",
+        member_shout.logs
     );
 
     // 3. Owner sends DM to `@alice` -> surfaces accepted count cleanly, and member inbox sync reads it!
@@ -3861,12 +3858,10 @@ fn p1_5_submit_active_modal_fails_closed_on_lifecycle_toctou_and_stale_snapshot_
             },
             ModalState::ComposeMessage {
                 pen_slug: "homepen".to_owned(),
-                is_owner: true,
                 mode: ComposeMode::Shout,
                 active_field: super::state::ComposeField::Body,
                 recipient: ModalInput::default(),
                 body: ModalInput::new("hello"),
-                pinned: false,
                 error: None,
             },
             ModalState::OpenDoorConfig {
@@ -3961,7 +3956,7 @@ async fn p1_5_dm_and_shout_executors_reject_quarantined_pending_delete_and_froze
         );
 
         let shout =
-            execute_send_shout(ctx.clone(), "farm".to_owned(), "blocked".to_owned(), false).await;
+            execute_send_shout(ctx.clone(), "farm".to_owned(), "blocked".to_owned()).await;
         assert!(
             shout.logs.iter().any(|(lvl, _)| *lvl == LogLevel::Error),
             "Shout must fail closed on non-active pen: {:?}",
@@ -4187,12 +4182,10 @@ fn p2_3_live_modal_input_preserves_spaces_and_uses_display_width_cursor() {
     state.open_modal_at(
         ModalState::ComposeMessage {
             pen_slug: "homepen".to_owned(),
-            is_owner: true,
             mode: ComposeMode::Shout,
             active_field: super::state::ComposeField::Body,
             recipient: ModalInput::default(),
             body: ModalInput::new("hello  "),
-            pinned: false,
             error: None,
         },
         now,
@@ -4214,12 +4207,10 @@ fn p2_3_live_modal_input_preserves_spaces_and_uses_display_width_cursor() {
     state.open_modal_at(
         ModalState::ComposeMessage {
             pen_slug: "homepen".to_owned(),
-            is_owner: true,
             mode: ComposeMode::Shout,
             active_field: super::state::ComposeField::Body,
             recipient: ModalInput::default(),
             body: cjk_input,
-            pinned: false,
             error: None,
         },
         now,
@@ -5874,15 +5865,9 @@ fn mud_messages_stream_local_dm_echo_pen_unread_badges_and_shout_alert() {
     let rows_b = buffer_rows(&render_to_terminal(120, 36, &state, &theme));
     let full_b = rows_b.join("\n");
     assert!(!rows_b[0].contains("[SHOUT]"));
-    let y_pin = rows_b
-        .iter()
-        .position(|r| r.contains("[PIN #7] @alice: Pinned pen-b update"))
-        .expect("pinned header");
-    let y_rule = y_pin + 1;
     assert!(
-        rows_b[y_rule].contains("────────"),
-        "rule must sit immediately below pin; row {y_rule}: {:?}",
-        rows_b[y_rule]
+        !full_b.contains("[PIN #7]"),
+        "legacy pinned shout must not render an anchored [PIN] banner:\n{full_b}"
     );
 
     let y_shout = rows_b
@@ -5902,8 +5887,8 @@ fn mud_messages_stream_local_dm_echo_pen_unread_badges_and_shout_alert() {
         .position(|r| r.contains("[APP hogman.send cafebabe]"))
         .expect("APP row");
     assert!(
-        y_pin < y_rule && y_rule < y_shout && y_shout < y_dm_in && y_dm_in < y_dm_out && y_dm_out < y_app,
-        "MUD stream must be chronological newest-at-bottom below anchored pin:\n{full_b}"
+        y_shout < y_dm_in && y_dm_in < y_dm_out && y_dm_out < y_app,
+        "MUD stream must be chronological newest-at-bottom:\n{full_b}"
     );
 
     // 5. Scroll-up pause & bottom-pinned auto-follow on Messages tab!
@@ -5930,7 +5915,7 @@ fn mud_messages_stream_local_dm_echo_pen_unread_badges_and_shout_alert() {
     state.record_right_max_scroll(out_bottom.right_max_scroll);
     let bottom_text = buffer_text(&term_bottom);
     assert!(bottom_text.contains("stream-history-msg-24"));
-    assert!(bottom_text.contains("[PIN #7] @alice: Pinned pen-b update"));
+    assert!(!bottom_text.contains("[PIN #7]"));
     assert!(bottom_text.contains("↑↓"), "expected scroll indicator");
 
     // Scroll up with Shift+K -> pauses auto-follow with `[PAUSED · ↓ new]`.
@@ -6164,12 +6149,36 @@ fn members_panel_grouped_dropdown_badges_and_actions() {
         expanded_rows.join("\n")
     );
 
-    // Selecting child device `owner-ipad` shows Device Inspector, and Space collapses back to @alice.
+    // Selecting child device `laptop*` (active host with CertGrant) shows `Cert Grant:  active` (no TTL countdown),
+    // and `owner-ipad` shows `none (personal device)`; Space collapses back to @alice.
     let _ = press(&mut state, KeyCode::Char('j'), now); // laptop*
+    let host_details = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(host_details.contains("Device Inspector · @alice / laptop"));
+    assert!(
+        host_details.contains("Cert Grant:") && host_details.contains("active"),
+        "active host Device Inspector must show `Cert Grant: active`:\n{host_details}"
+    );
+    assert!(
+        !host_details.contains("d left") && !host_details.contains("Expiring Host CertGrants"),
+        "active host Device Inspector must omit TTL countdown:\n{host_details}"
+    );
+
+    // Host without active CertGrant shows clean `none` (not `none / expired`).
+    state.snapshot.dashboard.pens[0].members[0].has_active_cert_grant = false;
+    let host_no_grant_details = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(
+        host_no_grant_details.contains("Cert Grant:")
+            && host_no_grant_details.contains("none")
+            && !host_no_grant_details.contains("none / expired"),
+        "host without CertGrant must show plain `none`:\n{host_no_grant_details}"
+    );
+    state.snapshot.dashboard.pens[0].members[0].has_active_cert_grant = true;
+
     let _ = press(&mut state, KeyCode::Char('j'), now); // owner-ipad
     let dev_details = buffer_text(&render_to_terminal(120, 32, &state, &theme));
     assert!(dev_details.contains("Device Inspector · @alice / owner-ipad"));
     assert!(dev_details.contains("device"));
+    assert!(dev_details.contains("none (personal device)"));
     assert!(!dev_details.contains("[DEV]"));
 
     let _ = press(&mut state, KeyCode::Char(' '), now);
@@ -7279,9 +7288,10 @@ fn pr3_vt100_stream_service_str_badge_suppresses_https_osc8_and_browser_open() {
     assert!(
         state.toast.as_ref().is_some_and(|(_, m, _)| {
             m.contains("hogman listen remove tickets --pen homepen")
-                && m.contains("hogman apply --prune")
+                && m.contains("hogman apply")
+                && !m.contains("--prune")
         }),
-        "x on [STR] must point user to hogman.toml + hogman apply --prune: {:?}",
+        "x on [STR] must point user to hogman.toml + hogman apply: {:?}",
         state.toast
     );
 }
@@ -8182,7 +8192,7 @@ fn v0215_vt100_whole_member_kick_modal_host_escalation_render_and_lifecycle_toct
         fingerprint: "B2B2-B2B2-B2B2-B2B2".to_owned(),
         is_this_device: false,
         is_owner_handle: false,
-        active_cert_grant_expires_at_unix: None,
+        has_active_cert_grant: false,
         share_count: 0,
         stream_service_count: 0,
     });
@@ -8194,7 +8204,7 @@ fn v0215_vt100_whole_member_kick_modal_host_escalation_render_and_lifecycle_toct
         fingerprint: "D2D2-D2D2-D2D2-D2D2".to_owned(),
         is_this_device: false,
         is_owner_handle: false,
-        active_cert_grant_expires_at_unix: None,
+        has_active_cert_grant: false,
         share_count: 0,
         stream_service_count: 0,
     });
@@ -8873,5 +8883,44 @@ async fn v0215_vt100_member_restore_modal_warning_handle_confirmation_cancel_and
             .pending_restored_member_ids
             .contains_key("carol"),
         "expired pending restore must be pruned fail-closed"
+    );
+}
+
+#[test]
+fn t64_tui_shout_never_requires_owner_vault_and_hides_pin_controls() {
+    let theme = Theme::amber();
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    // Mark owner vault sealed & locked — shouts must still never require owner vault unlock.
+    state.snapshot.dashboard.pens[0].owner_vault_sealed = true;
+
+    let _ = press(&mut state, KeyCode::Char('s'), now);
+    let modal_text = buffer_text(&render_to_terminal(120, 36, &state, &theme));
+    assert!(modal_text.contains("To: #homepen (all pen members)"));
+    assert!(!modal_text.contains("--pin"));
+    assert!(!modal_text.contains("Ctrl-P"));
+    assert!(!modal_text.contains("Pin announcement"));
+
+    // Ctrl-P is a no-op and never modifies the compose modal or inserts characters.
+    let _ = handle_key_event_at(
+        &mut state,
+        KeyCode::Char('p'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Press,
+        now,
+    );
+    type_str(&mut state, "Regular shout", now);
+    let action = press(&mut state, KeyCode::Enter, now);
+    assert_eq!(
+        action,
+        KeyAction::SendShout {
+            pen_slug: "homepen".to_owned(),
+            body: "Regular shout".to_owned(),
+        }
+    );
+    assert_eq!(
+        action.requires_owner_vault_pen(),
+        None,
+        "T-64: shouts must never require owner vault unlock"
     );
 }

@@ -37,10 +37,10 @@ pub(super) async fn run_apply(ctx: &CliContext, args: ApplyArgs) -> anyhow::Resu
         file: args.file,
         pen: args.pen,
         dry_run: args.dry_run,
-        prune: args.prune,
         yes: args.yes,
         allow_unsafe: args.allow_unsafe,
         offline: args.offline,
+        json: ctx.json,
         allow_insecure_http: ctx.allow_insecure_http,
         #[cfg(test)]
         fail_phase3_after_publish_for_test: None,
@@ -91,6 +91,9 @@ pub(super) async fn run_apply(ctx: &CliContext, args: ApplyArgs) -> anyhow::Resu
         if !report.plan.has_any_change() {
             println!("No changes.");
         } else {
+            if !report.plan_printed {
+                print!("{}", report.plan_text);
+            }
             print!("{}", report.format_status_table());
         }
     }

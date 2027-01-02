@@ -80,10 +80,11 @@ module hogman_v2 {
     gmkEpoch: int, keyCommit: int, hasRecoveryWrap: bool, recoveryWrapEk: str,
     targetDev: str, targetIsHost: bool, ownerEkHash: str
   }
-  type CertGrant = { grantId: str, penSlug: str, shareSlug: str, hostDev: str }
+  type CertGrant = { grantId: str, penSlug: str, shareSlug: str, hostDev: str, ownerEpoch: int }
   type AcmeReceipt = {
     penSlug: str, shareSlug: str, grantId: str, hostDev: str,
-    grantWasActive: bool, grantWasRevoked: bool, hostWasActive: bool, hostWasRevoked: bool,
+    grantWasActive: bool, grantWasRevoked: bool, grantWasCurrentEpoch: bool,
+    hostWasActive: bool, hostWasRevoked: bool,
     popWasValid: bool, penWasFrozen: bool, penWasPendingDelete: bool
   }
   type HostSharesReceipt = {
@@ -141,7 +142,8 @@ module hogman_v2 {
   pure def isGrantValid(r: RosterState, a: AuthState, gid: str): bool =
     not(a.frozen) and not(a.pendingDelete) and gid.in(r.grants.keys()) and not(gid.in(r.revokedGrants)) and {
       val g = r.grants.get(gid)
-      g.hostDev.in(r.hostPubkeys) and g.hostDev.in(r.activeDevices)
+      g.ownerEpoch == a.ownerEpoch
+        and g.hostDev.in(r.hostPubkeys) and g.hostDev.in(r.activeDevices)
         and not(g.hostDev.in(r.revokedPubkeys))
         and DEV_KEY_ALG.get(g.hostDev) >= a.minSigAlg
     }
@@ -411,7 +413,7 @@ module hogman_v2 {
     ) commitAppend(
       "IssueCertGrant", actor, "", sigAlg, 0, false, "", auth, crypto,
       { ...roster,
-        grants: roster.grants.put(grantId, { grantId: grantId, penSlug: penSlug, shareSlug: shareSlug, hostDev: hostDev }),
+        grants: roster.grants.put(grantId, { grantId: grantId, penSlug: penSlug, shareSlug: shareSlug, hostDev: hostDev, ownerEpoch: auth.ownerEpoch }),
         everGrants: roster.everGrants.union(Set(grantId)) }
     ) else rejectOp("IssueCertGrant", actor, "rejected")
 
@@ -430,6 +432,7 @@ module hogman_v2 {
   ): bool = {
     val gActive = reqGrantId.in(roster.grants.keys())
     val gRevoked = reqGrantId.in(roster.revokedGrants)
+    val gCurrentEpoch = gActive and roster.grants.get(reqGrantId).ownerEpoch == auth.ownerEpoch
     val hRevoked = reqHostDev.in(roster.revokedPubkeys)
     val hActive = reqHostDev.in(roster.hostPubkeys) and reqHostDev.in(roster.activeDevices)
       and not(hRevoked) and DEV_KEY_ALG.get(reqHostDev) >= auth.minSigAlg
@@ -447,6 +450,7 @@ module hogman_v2 {
         penSlug: reqPenSlug, shareSlug: reqShareSlug, grantId: reqGrantId,
         hostDev: reqHostDev,
         grantWasActive: gActive, grantWasRevoked: gRevoked,
+        grantWasCurrentEpoch: gCurrentEpoch,
         hostWasActive: hActive, hostWasRevoked: hRevoked,
         popWasValid: reqPopValid,
         penWasFrozen: auth.frozen, penWasPendingDelete: auth.pendingDelete
@@ -712,7 +716,7 @@ module hogman_v2 {
         equivocate(oldOwn, maxInt(1, auth.ownerEpoch - 1), tSeq, auth.minSigAlg)
       } else rejectOp("Equivocate", "none", "rejected")
     },
-    { nondet s = Set(auth.pkRecovery, auth.pkOwner, "rec_weak").oneOf(); nondet no = OWNER_PKS.oneOf(); nondet rd = Set(Set(), Set("d1"), Set("d2"), Set("h1"), Set("d1", "d2")).oneOf(); nondet ekh = OWNER_EK_HASHES.oneOf(); nondet sa = Set(auth.minSigAlg, 1).oneOf(); nondet wa = Set(auth.minWrapAlg, 1).oneOf(); rotateOwnerWithEk(s, no, rd, ekh, sa, wa) },
+    { nondet s = Set(auth.pkRecovery, auth.pkOwner, "rec_weak").oneOf(); nondet no = OWNER_PKS.oneOf(); nondet rd = Set(Set(), Set("d1"), Set("d2"), Set("h1"), Set("d1", "d2"), roster.activeDevices).oneOf(); nondet ekh = OWNER_EK_HASHES.oneOf(); nondet sa = Set(auth.minSigAlg, 1).oneOf(); nondet wa = Set(auth.minWrapAlg, 1).oneOf(); rotateOwnerWithEk(s, no, rd, ekh, sa, wa) },
     { nondet sr = Set(auth.pkRecovery, auth.pkOwner, "rec_weak").oneOf(); nondet np = REC_PKS.oneOf(); nondet ne = REC_EKS.oneOf(); rotateRecoveryKey(auth.pkOwner, sr, np, ne, auth.minSigAlg, auth.minWrapAlg) },
     { nondet a = Set(auth.pkOwner, "d2", "own_weak").oneOf(); deletePen(a, auth.minSigAlg) },
     { nondet a = Set(auth.pkOwner, "d2").oneOf(); nondet ds = Set(auth.pendingDeleteSeq, 1).oneOf(); cancelDeleteByOwner(a, ds, auth.minSigAlg) },
@@ -1030,10 +1034,36 @@ module hogman_v2 {
         and (e.recoveryEpoch != auth.recoveryEpoch or e.author != auth.pkRecovery)))
     })
 
+  // Invariant 9 (D-135 Design A): Host CertGrant authority lasts until revoked (zero clock
+  // reliance). Every usable grant in `isGrantValid` / `effectiveActiveGrants` and every accepted
+  // `ns1ValidateAcme` receipt MUST belong to an active compliant host in the current `ownerEpoch`,
+  // MUST NOT be revoked, and MUST be unusable whenever the pen is frozen or pending deletion.
+  val InvGrantAuthorityUntilRevoked: bool =
+    roster.grants.keys().forall(gid => {
+      val g = roster.grants.get(gid)
+      not(gid.in(roster.revokedGrants)) and g.ownerEpoch == auth.ownerEpoch
+    })
+    and effectiveActiveGrants(roster, auth).forall(gid => {
+      val g = roster.grants.get(gid)
+      not(auth.frozen) and not(auth.pendingDelete)
+        and gid.in(roster.grants.keys()) and not(gid.in(roster.revokedGrants))
+        and g.ownerEpoch == auth.ownerEpoch
+        and g.hostDev.in(roster.activeDevices)
+        and g.hostDev.in(roster.hostPubkeys)
+        and not(g.hostDev.in(roster.revokedPubkeys))
+        and DEV_KEY_ALG.get(g.hostDev) >= auth.minSigAlg
+    })
+    and roster.acceptedAcme.forall(r =>
+      r.grantWasActive and not(r.grantWasRevoked) and r.grantWasCurrentEpoch
+      and r.hostWasActive and not(r.hostWasRevoked)
+      and r.popWasValid and not(r.penWasFrozen) and not(r.penWasPendingDelete)
+    )
+
   val AllInvariants: bool =
     InvLinearChainAndEquivocation and InvRecoveryCompleteness and InvTheftRecoverySafety
     and InvCheckpointAndRevocationSafety and InvAlgFloorAndDnsScope
-    and InvHostRoleAndGrantRevocation and InvOwnerEkHashLifecycle and InvPenDeleteAndSelfRevokeSafety
+    and InvHostRoleAndGrantRevocation and InvOwnerEkHashLifecycle
+    and InvPenDeleteAndSelfRevokeSafety and InvGrantAuthorityUntilRevoked
 
   // =========================================================================
   // 7. Reachability Witnesses (Non-Vacuity Verification)
@@ -1358,6 +1388,153 @@ module hogman_v2 {
       .then(rotateOwner("rec1", "own2", Set(), 1, 1))
       .expect(ghost.lastResult == "ok" and auth.ownerEpoch == 2 and crypto.gmkEpoch == 2 and roster.selfRevokedPubkeys == Set() and AllInvariants)
 
+  // D-134 (1): Surgical zero-downtime recovery revokes ONLY lost laptop d1, unconditionally
+  // revokes all old-epoch CertGrants (g1), keeps h1 & d2 active with (2, 2) wraps, and
+  // immediately re-issues CertGrant g2 to surviving host h1 under ownerEpoch == 2.
+  run testSurgicalZeroDowntimeRecoverReissueHostGrantTest =
+    init
+      .then(addDevice("own1", "d2", false, 1, 1))
+      .then(addDevice("own1", "h1", true, 1, 1))
+      .then(issueCertGrant("own1", "g1", "pen1", "app1", "h1", 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g1"))
+      .then(rotateOwner("rec1", "own2", Set("d1"), 1, 1))
+      .expect(
+        ghost.lastResult == "ok" and auth.ownerEpoch == 2 and crypto.gmkEpoch == 2
+        and roster.grants == Map() and "g1".in(roster.revokedGrants)
+        and "d1".in(roster.revokedPubkeys) and not("d1".in(roster.activeDevices))
+        and "h1".in(roster.activeDevices) and "h1".in(roster.hostPubkeys)
+        and "d2".in(roster.activeDevices)
+        and (2, 2, "h1").in(crypto.deviceWraps.keys())
+        and (2, 2, "d2").in(crypto.deviceWraps.keys())
+        and not((2, 2, "d1").in(crypto.deviceWraps.keys()))
+        and AllInvariants
+      )
+      .then(ns1ValidateAcme("pen1", "app1", "g1", "h1", true))
+      .expect(ghost.lastResult == "rejected" and AllInvariants)
+      .then(issueCertGrant("own2", "g2", "pen1", "app1", "h1", 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g2"))
+      .then(acceptHostShares("h1"))
+      .expect(ghost.lastResult == "ok")
+      .then(ns1ValidateAcme("pen1", "app1", "g2", "h1", true))
+      .expect(ghost.lastResult == "ok" and auth.ownerEpoch == 2 and AllInvariants)
+
+  // D-134 (2): Zero-revocation (--revoke-none) surgical path keeps all active devices,
+  // still unconditionally clears old-epoch CertGrants, and immediately re-issues g2.
+  run testZeroRevocationSurgicalRecoverAndReissueGrantTest =
+    init
+      .then(addDevice("own1", "d2", false, 1, 1))
+      .then(addDevice("own1", "h1", true, 1, 1))
+      .then(issueCertGrant("own1", "g1", "pen1", "app1", "h1", 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g1"))
+      .then(rotateOwner("rec1", "own2", Set(), 1, 1))
+      .expect(
+        ghost.lastResult == "ok" and auth.ownerEpoch == 2 and crypto.gmkEpoch == 2
+        and roster.grants == Map() and "g1".in(roster.revokedGrants)
+        and "d1".in(roster.activeDevices) and "d2".in(roster.activeDevices)
+        and "h1".in(roster.activeDevices) and "h1".in(roster.hostPubkeys)
+        and (2, 2, "d1").in(crypto.deviceWraps.keys())
+        and (2, 2, "d2").in(crypto.deviceWraps.keys())
+        and (2, 2, "h1").in(crypto.deviceWraps.keys())
+        and AllInvariants
+      )
+      .then(ns1ValidateAcme("pen1", "app1", "g1", "h1", true))
+      .expect(ghost.lastResult == "rejected")
+      .then(issueCertGrant("own2", "g2", "pen1", "app1", "h1", 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g2"))
+      .then(acceptHostShares("h1"))
+      .expect(ghost.lastResult == "ok")
+      .then(ns1ValidateAcme("pen1", "app1", "g2", "h1", true))
+      .expect(ghost.lastResult == "ok" and auth.ownerEpoch == 2 and AllInvariants)
+
+  // D-134 (3): Full --stolen recovery revokes roster.activeDevices (leaving activeDevices == Set()),
+  // then a blank machine self-enrolls via AddDevice (d3) and immediately issues CertGrant g2.
+  run testStolenFullWipeAndBlankMachineEnrollAndGrantTest =
+    init
+      .then(addDevice("own1", "d2", false, 1, 1))
+      .then(addDevice("own1", "h1", true, 1, 1))
+      .then(issueCertGrant("own1", "g1", "pen1", "app1", "h1", 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g1"))
+      .then(rotateOwner("rec1", "own2", roster.activeDevices, 1, 1))
+      .expect(
+        ghost.lastResult == "ok" and auth.ownerEpoch == 2 and crypto.gmkEpoch == 2
+        and roster.activeDevices == Set() and roster.hostPubkeys == Set()
+        and "d1".in(roster.revokedPubkeys) and "d2".in(roster.revokedPubkeys) and "h1".in(roster.revokedPubkeys)
+        and roster.grants == Map() and "g1".in(roster.revokedGrants)
+        and AllInvariants
+      )
+      .then(ns1ValidateAcme("pen1", "app1", "g1", "h1", true))
+      .expect(ghost.lastResult == "rejected")
+      .then(addDevice("own2", "d3", true, 1, 1))
+      .expect(
+        ghost.lastResult == "ok" and roster.activeDevices == Set("d3") and "d3".in(roster.hostPubkeys)
+        and (2, 2, "d3").in(crypto.deviceWraps.keys())
+      )
+      .then(issueCertGrant("own2", "g2", "pen1", "app1", "d3", 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g2"))
+      .then(acceptHostShares("d3"))
+      .expect(ghost.lastResult == "ok")
+      .then(ns1ValidateAcme("pen1", "app1", "g2", "d3", true))
+      .expect(ghost.lastResult == "ok" and auth.ownerEpoch == 2 and AllInvariants)
+
+  // D-135 (Design A): Host CertGrant authority lasts until revoked (zero wall-clock reliance).
+  // Active grants remain usable across non-revoking ops/checkpoints, while RevokeGrant,
+  // SetDeviceHost(false), RevokeDevice (kick), RotateOwner, and DeletePen immediately make an
+  // active grant unusable by ns1ValidateAcme.
+  run testD135GrantAuthorityUntilRevokedZeroClockTest =
+    initWithGenesis(true, "")
+      .then(addDevice("own1", "h1", true, 1, 1))
+      .then(addDevice("own1", "h2", true, 1, 1))
+      .then(issueCertGrant("own1", "g1", "pen1", "app1", "h1", 1))
+      .then(issueCertGrant("own1", "g2", "pen1", "web2", "h2", 1))
+      .then(issueCertGrant("own1", "g3", "pen1", "app1", "d1", 1))
+      .expect(
+        isGrantValid(roster, auth, "g1")
+        and isGrantValid(roster, auth, "g2")
+        and isGrantValid(roster, auth, "g3")
+      )
+      // Non-revoking transitions (RotateRecoveryKey, EmitCheckpoint) never expire active grants.
+      .then(rotateRecoveryKey("own1", "rec1", "rec2", "ek_rec2", 1, 1))
+      .then(emitCheckpoint("own1", 1))
+      .then(ns1ValidateAcme("pen1", "app1", "g1", "h1", true))
+      .expect(ghost.lastResult == "ok" and AllInvariants)
+      // 1. Stripping host role (SetDeviceHost(false)) immediately renders g1 unusable by ns1.
+      .then(setDeviceHost("own1", "h1", false, 1))
+      .expect(ghost.lastResult == "ok" and not(isGrantValid(roster, auth, "g1")))
+      .then(ns1ValidateAcme("pen1", "app1", "g1", "h1", true))
+      .expect(ghost.lastResult == "rejected" and AllInvariants)
+      // 2. Kicking host (RevokeDevice) immediately renders g2 unusable by ns1.
+      .then(revokeDevice("own1", "h2", 1, 1))
+      .expect(ghost.lastResult == "ok" and not(isGrantValid(roster, auth, "g2")))
+      .then(ns1ValidateAcme("pen1", "web2", "g2", "h2", true))
+      .expect(ghost.lastResult == "rejected" and AllInvariants)
+      // 3. DeletePen immediately blocks g3 until CancelDelete; RotateOwner permanently wipes g3.
+      .then(deletePen("own1", 1))
+      .expect(ghost.lastResult == "ok" and not(isGrantValid(roster, auth, "g3")))
+      .then(ns1ValidateAcme("pen1", "app1", "g3", "d1", true))
+      .expect(ghost.lastResult == "rejected")
+      .then(cancelDeleteByOwner("own1", log.headSeq, 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g3"))
+      .then(ns1ValidateAcme("pen1", "app1", "g3", "d1", true))
+      .expect(ghost.lastResult == "ok")
+      // 4. RotateOwner immediately makes g3 unusable by ns1 (superseded ownerEpoch + revokedGrants).
+      .then(rotateOwner("rec2", "own2", Set(), 1, 1))
+      .expect(
+        ghost.lastResult == "ok" and auth.ownerEpoch == 2
+        and not(isGrantValid(roster, auth, "g3"))
+        and "g3".in(roster.revokedGrants)
+      )
+      .then(ns1ValidateAcme("pen1", "app1", "g3", "d1", true))
+      .expect(ghost.lastResult == "rejected" and AllInvariants)
+      // 5. Explicit RevokeGrant in epoch 2 immediately renders a fresh grant g4 unusable by ns1.
+      .then(issueCertGrant("own2", "g4", "pen1", "app1", "d1", 1))
+      .expect(ghost.lastResult == "ok" and isGrantValid(roster, auth, "g4"))
+      .then(ns1ValidateAcme("pen1", "app1", "g4", "d1", true))
+      .expect(ghost.lastResult == "ok")
+      .then(revokeGrant("own2", "g4", 1))
+      .expect(ghost.lastResult == "ok" and not(isGrantValid(roster, auth, "g4")))
+      .then(ns1ValidateAcme("pen1", "app1", "g4", "d1", true))
+      .expect(ghost.lastResult == "rejected" and AllInvariants)
+
   // =========================================================================
   // 9. Negative Tests (Broken-Safeguard Mutants — NOT Reachable From `step`)
   // =========================================================================
@@ -1439,7 +1616,17 @@ module hogman_v2 {
     log' = log, auth' = auth, crypto' = crypto, ghost' = ghost,
     roster' = { ...roster, acceptedAcme: roster.acceptedAcme.union(Set({
       penSlug: "pen1", shareSlug: "app1", grantId: "g1", hostDev: "h1",
-      grantWasActive: false, grantWasRevoked: true, hostWasActive: true, hostWasRevoked: false,
+      grantWasActive: false, grantWasRevoked: true, grantWasCurrentEpoch: true,
+      hostWasActive: true, hostWasRevoked: false,
+      popWasValid: true, penWasFrozen: false, penWasPendingDelete: false
+    })) }
+  }
+  action mutantAcceptStaleEpochGrantAcme: bool = all {
+    log' = log, auth' = auth, crypto' = crypto, ghost' = ghost,
+    roster' = { ...roster, acceptedAcme: roster.acceptedAcme.union(Set({
+      penSlug: "pen1", shareSlug: "app1", grantId: "g1", hostDev: "d1",
+      grantWasActive: true, grantWasRevoked: false, grantWasCurrentEpoch: false,
+      hostWasActive: true, hostWasRevoked: false,
       popWasValid: true, penWasFrozen: false, penWasPendingDelete: false
     })) }
   }
@@ -1452,7 +1639,7 @@ module hogman_v2 {
     log' = log, auth' = auth, crypto' = crypto, ghost' = ghost,
     roster' = { ...roster,
       hostPubkeys: Set(),
-      grants: roster.grants.put("g1", { grantId: "g1", penSlug: "pen1", shareSlug: "app1", hostDev: "d1" })
+      grants: roster.grants.put("g1", { grantId: "g1", penSlug: "pen1", shareSlug: "app1", hostDev: "d1", ownerEpoch: auth.ownerEpoch })
     }
   }
   action mutantRevokeLeavesHostActive: bool = all {
@@ -1532,4 +1719,8 @@ module hogman_v2 {
     initWithGenesis(true, "").then(addDevice("own1", "d2", false, 1, 1)).then(mutantSelfRevokeOtherDevice).expect(not(InvPenDeleteAndSelfRevokeSafety))
   run testNegCancelDeleteWhenNotPendingTest =
     initWithGenesis(true, "").then(mutantCancelDeleteWhenNotPending).expect(not(InvPenDeleteAndSelfRevokeSafety))
+  run testNegInv9CatchesGrantSurvivingRotateOwnerTest =
+    initWithGenesis(true, "").then(issueCertGrant("own1", "g1", "pen1", "app1", "d1", 1)).then(mutantLeaveGrantOnRotateOwner).expect(not(InvGrantAuthorityUntilRevoked))
+  run testNegInv9CatchesStaleEpochGrantAcmeTest =
+    initWithGenesis(true, "").then(mutantAcceptStaleEpochGrantAcme).expect(not(InvGrantAuthorityUntilRevoked))
 }

@@ -119,6 +119,11 @@ impl NetSendStream {
         self.inner
     }
 
+    /// Numeric QUIC stream identifier of this send half.
+    pub fn stream_id(&self) -> u64 {
+        u64::from(self.inner.id())
+    }
+
     /// Marks the send stream as cleanly finished.
     pub fn finish(&mut self) -> Result<()> {
         self.inner
@@ -131,6 +136,25 @@ impl NetSendStream {
         self.inner
             .reset(iroh::endpoint::VarInt::from_u32(error_code))
             .map_err(|err| NetError::Connection(format!("stream reset failed: {err}")))
+    }
+
+    /// Pins this send stream to transmit `STREAM` frames strictly on `path_id`
+    /// (`noq::StreamAffinity::Sticky(path_id)`).
+    pub fn pin_to_path(&self, path_id: iroh::endpoint::PathId) -> Result<()> {
+        crate::direct::pin_send_stream_to_path(&self.inner, path_id)
+    }
+
+    /// Pins this send stream strictly to `conn`'s currently selected direct IP path with a
+    /// post-pin freshness check, failing closed (`StreamAffinity::Block` +
+    /// [`NetError::DirectPathRequired`]) if no direct IP path is selected.
+    pub fn pin_to_direct_path(&self, conn: &IrohPeerConnection) -> Result<iroh::endpoint::PathId> {
+        crate::direct::pin_send_stream_to_direct_path(conn.inner(), &self.inner)
+    }
+
+    /// Blocks this send stream from scheduling any further `STREAM` frames on any path
+    /// (`noq::StreamAffinity::Block`).
+    pub fn block_sending(&self) -> Result<()> {
+        crate::direct::block_send_stream(&self.inner)
     }
 }
 
@@ -284,5 +308,10 @@ impl IrohPeerConnection {
     /// Returns `true` if the connection is already closed.
     pub fn is_closed(&self) -> bool {
         self.inner.close_reason().is_some()
+    }
+
+    /// Returns the [`iroh::endpoint::PathId`] of the currently selected direct IP path, if any.
+    pub fn selected_direct_path_id(&self) -> Option<iroh::endpoint::PathId> {
+        crate::direct::selected_direct_path_id(&self.inner)
     }
 }

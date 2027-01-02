@@ -218,7 +218,6 @@ fn route_table_matches_shares_and_exposes_gossip() {
     let mut direct_addrs = HashMap::new();
     direct_addrs.insert(root_host, vec![direct_hint]);
 
-    let future_exp = crate::ops::unix_now_secs() + 86_400;
     let resolved_shares = vec![
         crate::ops::ResolvedShareRoute {
             scope_key: crate::state::canonical_share_scope_key("app"),
@@ -228,7 +227,6 @@ fn route_table_matches_shares_and_exposes_gossip() {
             display_name: "Root App".to_owned(),
             kind: hogman_dag::HostShareKind::Web,
             host_pubkey: root_host,
-            grant_expires_at_unix: future_exp,
             from_owner_directory: true,
             has_verified_host_metadata: true,
         },
@@ -240,7 +238,6 @@ fn route_table_matches_shares_and_exposes_gossip() {
             display_name: "Wiki App".to_owned(),
             kind: hogman_dag::HostShareKind::Web,
             host_pubkey: second_host,
-            grant_expires_at_unix: future_exp,
             from_owner_directory: true,
             has_verified_host_metadata: true,
         },
@@ -664,7 +661,6 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
             pen_slug: "myfarm".to_owned(),
         },
         &host_pk.to_hex(),
-        30,
         false,
         true,
     )
@@ -1572,6 +1568,170 @@ async fn daemon_refuses_sse_watch_when_config_json_is_corrupt() {
 }
 
 #[tokio::test]
+async fn t50_daemon_fails_closed_on_corrupt_config_with_remote_relay_and_wires_proxy_to_endpoint() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    hogman_net::ensure_crypto_provider();
+
+    // Part A: When a pen has configured remote relays and config.json is corrupt, daemon MUST
+    // fail closed and NOT start the pen runtime (never bypassing corporate proxy).
+    let tmp_bad = TempStateDir::new("daemon-t50-bad");
+    let state_dir_bad = tmp_bad.path().to_path_buf();
+    let group_id_bad = {
+        let mut store = ClientStore::open(state_dir_bad.clone()).unwrap();
+        let kc = open_hot_keychain(&state_dir_bad).unwrap();
+        let seed = load_or_init_master_seed(&kc).unwrap();
+        let group_id = hogman_dag::GroupId::generate().unwrap();
+        let sk_transport = derive_pen_transport_key(&seed, &group_id);
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let sk_rec = Ed25519SecretKey::generate().unwrap();
+        store_pen_gmk(&kc, group_id, &Gmk::generate().unwrap()).unwrap();
+        let rec = PenClientRecord::new_active(
+            group_id,
+            hogman_dag::EntryHash([0x61; 32]),
+            "badcfgrelay".to_owned(),
+            "pens.example".to_owned(),
+            sk_transport.public_key(),
+            sk_owner.public_key(),
+            sk_rec.public_key(),
+            1,
+            1,
+            1,
+            1,
+            hogman_dag::EntryHash([0x62; 32]),
+            Url::parse("https://registry.example.invalid").unwrap(),
+            vec![Url::parse("https://relay-bad.example.invalid:443").unwrap()],
+            None,
+        );
+        store.upsert_pen(rec).unwrap();
+        group_id
+    };
+    let bad_cfg_path = state_dir_bad.join("config.json");
+    std::fs::write(&bad_cfg_path, b"{corrupt json").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bad_cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let daemon_bad = super::DaemonRuntime::start(test_daemon_cfg(
+        state_dir_bad,
+        Duration::from_secs(60),
+    ))
+    .await
+    .expect("daemon starts cleanly while failing closed for pen with corrupt config");
+    assert!(
+        !daemon_bad
+            .inner
+            .active_pens
+            .lock()
+            .await
+            .contains_key(&group_id_bad),
+        "pen with remote relays MUST NOT start when config.json cannot be loaded safely"
+    );
+    daemon_bad.shutdown().await;
+
+    // Part B: With valid config.json `"proxy"`, daemon wires proxy_url into ManagedPenEndpoint
+    // so iroh dials the configured corporate proxy for the pen's non-loopback relay!
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let (relay_connect_tx, relay_connect_rx) = tokio::sync::oneshot::channel::<String>();
+    let relay_connect_tx = Arc::new(tokio::sync::Mutex::new(Some(relay_connect_tx)));
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = proxy_listener.accept().await {
+            let tx_slot = Arc::clone(&relay_connect_tx);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = sock.read(&mut buf).await
+                    && n > 0
+                {
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.contains("relay-t50.example.invalid:443")
+                        && let Some(tx) = tx_slot.lock().await.take()
+                    {
+                        let _ = tx.send(req);
+                    }
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+
+    let tmp_ok = TempStateDir::new("daemon-t50-ok");
+    let state_dir_ok = tmp_ok.path().to_path_buf();
+    let group_id_ok = {
+        let mut store = ClientStore::open(state_dir_ok.clone()).unwrap();
+        let kc = open_hot_keychain(&state_dir_ok).unwrap();
+        let seed = load_or_init_master_seed(&kc).unwrap();
+        let group_id = hogman_dag::GroupId::generate().unwrap();
+        let sk_transport = derive_pen_transport_key(&seed, &group_id);
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let sk_rec = Ed25519SecretKey::generate().unwrap();
+        store_pen_gmk(&kc, group_id, &Gmk::generate().unwrap()).unwrap();
+        let rec = PenClientRecord::new_active(
+            group_id,
+            hogman_dag::EntryHash([0x63; 32]),
+            "goodcfgrelay".to_owned(),
+            "pens.example".to_owned(),
+            sk_transport.public_key(),
+            sk_owner.public_key(),
+            sk_rec.public_key(),
+            1,
+            1,
+            1,
+            1,
+            hogman_dag::EntryHash([0x64; 32]),
+            Url::parse("https://registry.example.invalid").unwrap(),
+            vec![Url::parse("https://relay-t50.example.invalid:443").unwrap()],
+            None,
+        );
+        store.upsert_pen(rec).unwrap();
+        group_id
+    };
+    let ok_cfg_path = state_dir_ok.join("config.json");
+    std::fs::write(
+        &ok_cfg_path,
+        format!("{{\"proxy\":\"http://{proxy_addr}\"}}\n"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ok_cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let daemon_ok = super::DaemonRuntime::start(test_daemon_cfg(
+        state_dir_ok,
+        Duration::from_secs(60),
+    ))
+    .await
+    .expect("daemon starts with valid proxy config");
+    assert!(
+        daemon_ok
+            .inner
+            .active_pens
+            .lock()
+            .await
+            .contains_key(&group_id_ok),
+        "pen runtime must start when config.json proxy is valid"
+    );
+
+    let captured = tokio::time::timeout(Duration::from_secs(5), relay_connect_rx)
+        .await
+        .expect("daemon pen endpoint must route remote relay through configured proxy")
+        .expect("proxy captured CONNECT");
+    assert!(
+        captured.contains("CONNECT relay-t50.example.invalid:443"),
+        "expected CONNECT to remote relay through proxy, got: {captured:?}"
+    );
+
+    daemon_ok.shutdown().await;
+    proxy_task.abort();
+}
+
+#[tokio::test]
 async fn reconcile_tears_down_locally_wiped_pen_while_keeping_sibling_pen_live() {
     use crate::ops::wipe_pen_local_state;
 
@@ -1907,16 +2067,22 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     );
     dag.state.apply_entry(self_revoke, None).unwrap();
 
-    // Issue active CertGrants for local laptop, bob's NAS, and unprofiled server.
-    let laptop_grant_exp = now + 60 * 86_400;
-    let bob_grant_exp = now + 45 * 86_400;
-    let unprofiled_grant_exp = now + 30 * 86_400;
+    // Issue active CertGrants for local laptop (no-expiry sentinel), bob's NAS (legacy past-expiry > 0),
+    // and unprofiled server.
     let laptop_grant_id = GrantId::from_bytes([0x11; 16]);
     let bob_grant_id = GrantId::from_bytes([0x22; 16]);
     let unprofiled_grant_id = GrantId::from_bytes([0x33; 16]);
-    dag.issue_grant_with_id(owner_laptop_pk, laptop_grant_id, laptop_grant_exp);
-    dag.issue_grant_with_id(bob_nas.pk, bob_grant_id, bob_grant_exp);
-    dag.issue_grant_with_id(unprofiled_srv.pk, unprofiled_grant_id, unprofiled_grant_exp);
+    dag.issue_grant_with_id(
+        owner_laptop_pk,
+        laptop_grant_id,
+        hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX,
+    );
+    dag.issue_grant_with_id(bob_nas.pk, bob_grant_id, now - 86_400);
+    dag.issue_grant_with_id(
+        unprofiled_srv.pk,
+        unprofiled_grant_id,
+        hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX,
+    );
 
     // Store sk_owner and a staged pending_owner_key in local owner vault.
     owner_vault
@@ -2170,7 +2336,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     assert!(m_laptop.is_owner_handle);
     assert!(m_laptop.is_host);
     assert_eq!(m_laptop.fingerprint, format_device_fingerprint(&owner_laptop_pk));
-    assert_eq!(m_laptop.active_cert_grant_expires_at_unix, Some(laptop_grant_exp));
+    assert!(m_laptop.has_active_cert_grant);
     assert_eq!(m_laptop.share_count, 2);
     assert_eq!(m_laptop.stream_service_count, 1);
 
@@ -2181,19 +2347,22 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
         "secondary device sharing normalized owner handle must have is_owner_handle=true"
     );
     assert!(!m_phone.is_host);
-    assert_eq!(m_phone.active_cert_grant_expires_at_unix, None);
+    assert!(!m_phone.has_active_cert_grant);
     assert_eq!(m_phone.share_count, 0);
 
     let m_bob = find_member(&bob_nas.pk);
     assert!(!m_bob.is_this_device);
     assert!(!m_bob.is_owner_handle);
     assert!(m_bob.is_host);
-    assert_eq!(m_bob.active_cert_grant_expires_at_unix, Some(bob_grant_exp));
+    assert!(
+        m_bob.has_active_cert_grant,
+        "D-135: legacy past-expiry (> 0) grant must report has_active_cert_grant=true"
+    );
     assert_eq!(m_bob.share_count, 1);
 
     let m_demoted = find_member(&demoted_srv.pk);
     assert!(!m_demoted.is_host, "demoted server must have is_host=false");
-    assert_eq!(m_demoted.active_cert_grant_expires_at_unix, None);
+    assert!(!m_demoted.has_active_cert_grant);
     assert_eq!(m_demoted.share_count, 0);
 
     // Share-level fields.
@@ -2336,11 +2505,7 @@ fn admin_dashboard_snapshot_surfaces_pending_delete_timestamp_and_clears_active_
     assert_eq!(pen.delete_at_unix, Some(1_700_259_200));
     assert_eq!(pen.proxy_port, None);
     assert!(pen.shares.is_empty());
-    assert!(
-        pen.members
-            .iter()
-            .all(|m| m.active_cert_grant_expires_at_unix.is_none())
-    );
+    assert!(pen.members.iter().all(|m| !m.has_active_cert_grant));
 }
 
 #[tokio::test]

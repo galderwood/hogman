@@ -300,8 +300,6 @@ fn dispatch_cli_command(
                     device_name: a.device_name,
                     registry: a.registry,
                     relays: a.relays,
-                    server: a.server,
-                    client_only: a.client_only,
                     no_browser_open: a.no_browser_open,
                     offline: a.offline,
                     no_service: a.no_service,
@@ -324,7 +322,6 @@ fn dispatch_cli_command(
             show,
             close,
             one,
-            client_only,
             ttl,
             max_drops,
             door_id,
@@ -365,7 +362,6 @@ fn dispatch_cli_command(
                         max_drops: if one { Some(1) } else { max_drops },
                         own_device,
                         verify,
-                        client_only,
                         password_file: ctx.password_file.as_deref(),
                     },
                     &mut io,
@@ -378,7 +374,7 @@ fn dispatch_cli_command(
             let a = *args;
             let mut io = knock::StdApproveIo;
             let auto_service_enabled = service::is_auto_service_enabled(&ctx, a.no_service);
-            let (submitted, outcome) = knock::run_pobox_knock_with_client_only(
+            let (submitted, outcome) = knock::run_pobox_knock(
                 &ctx.state_dir,
                 ctx.allow_insecure_http,
                 ctx.json,
@@ -387,7 +383,6 @@ fn dispatch_cli_command(
                 a.handle.as_deref(),
                 a.device_name.as_deref(),
                 a.server,
-                a.client_only,
                 a.no_wait,
                 auto_service_enabled,
                 a.registry,
@@ -454,7 +449,6 @@ fn dispatch_cli_command(
                     pen: a.pen,
                     peer: a.peer,
                     all: a.all,
-                    pin: a.pin,
                     app: a.app,
                     stdin: a.stdin,
                     file: a.file,
@@ -498,7 +492,6 @@ fn dispatch_cli_command(
                 Some(InboxCommand::Approve {
                     pen,
                     door_id,
-                    client_only,
                     code,
                 }) => {
                     let mut io = knock::StdApproveIo;
@@ -508,7 +501,6 @@ fn dispatch_cli_command(
                         ctx.json,
                         pen.as_deref(),
                         door_id.as_deref(),
-                        client_only,
                         code.as_deref(),
                         ctx.password_file.as_deref(),
                         &mut io,
@@ -533,11 +525,8 @@ fn dispatch_cli_command(
         Commands::IssueGrant {
             pen,
             server,
-            ttl_days,
             offline,
-        } => Box::pin(async move {
-            grant::run_issue_grant(&ctx, pen, server, ttl_days, offline).await
-        }),
+        } => Box::pin(async move { grant::run_issue_grant(&ctx, pen, server, offline).await }),
         Commands::Kick {
             pen,
             target,

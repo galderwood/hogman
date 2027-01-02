@@ -307,22 +307,20 @@ impl LivePenRouteTable {
         }
     }
 
-    /// Resolves a validated [`ShareLabel`] to the owning host's [`PeerEndpointAddr`] at `now_unix`,
+    /// Resolves a validated [`ShareLabel`] to the owning host's [`PeerEndpointAddr`],
     /// enforcing fail-closed:
     /// 1. Exact ownership match from [`ops::resolve_effective_pen_shares`] (Owner `DirectorySnapshot`
     ///    or anti-hijack pinned `SignedHostShares` — NEVER another host that merely holds a cert!).
     /// 2. `self.active_hosts.contains(&route.host_pubkey)` (`C4`).
-    /// 3. Active non-expired Layer-0 `CertGrant` (`route.grant_expires_at_unix > now_unix`).
-    pub fn resolve_at(&self, label: &ShareLabel, now_unix: i64) -> Option<PeerEndpointAddr> {
+    ///
+    /// Under D-135 Design A, Layer-0 `CertGrant`s last until revoked (verified when building
+    /// `resolved_shares`); wall-clock grant expiry is not checked at dial time.
+    pub fn resolve_at(&self, label: &ShareLabel, _now_unix: i64) -> Option<PeerEndpointAddr> {
         let scope_key = canonical_share_scope_key(label.share());
         let route = self.resolved_shares.get(&scope_key)?;
 
         // Fail-closed C4: target host MUST be an active verified Layer-0 server (`is_host_active`).
         if !self.active_hosts.contains(&route.host_pubkey) {
-            return None;
-        }
-        // Fail-closed grant expiry re-check at dial time.
-        if route.grant_expires_at_unix <= now_unix {
             return None;
         }
 
@@ -516,7 +514,7 @@ mod live_route_table_tests {
         let mut state = AuthorityState::from_genesis(genesis).unwrap();
         if with_grant {
             let grant_id = GrantId::generate().unwrap();
-            let expires_at_unix = now + 90 * 86_400;
+            let expires_at_unix = hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX;
             let grant = UnsignedLogEntry {
                 protocol_version: PROTOCOL_VERSION,
                 group_id,

@@ -4,7 +4,7 @@ Minimal Manifest V3 browser extension for Chrome, Brave, Edge, Arc, Vivaldi, Chr
 
 > **Status (v0.2.3):** Packaged for the Chrome Web Store (`mgokdogedagoejnjmjpmbcmicbmhplkk`) and Firefox Add-ons (AMO, `hogman-browser@hogman.network`). Developers can also build and load unpacked builds locally from `browser-ext/dist/` using the steps below. Run `hogman vt100` in a terminal for the live pen console.
 >
-> **Scope (hosted `*.p.hogpen.network` only):** The published store builds cover hosted `*.p.hogpen.network` pens exclusively so extension permissions stay minimal (no `<all_urls>`). Pens on any other domain (such as staging environments or custom/self-hosted domains) are ignored by the store build — use a local PAC (`hogman share pac`), or build an unpacked staging extension with `--zone-suffix` below.
+> **Scope (hosted `*.p.hogpen.network` only):** Desktop Chrome, Brave, Edge, Arc, Vivaldi, Chromium, and Firefox (140+) are supported (there is no Safari extension yet). The published store builds cover hosted `*.p.hogpen.network` pens exclusively so extension permissions stay minimal (no `<all_urls>`). Pens on any other domain (such as staging environments or custom/self-hosted domains) are ignored by the store build — build an unpacked staging extension with `--zone-suffix` below.
 
 Ordinary browsing is never routed through Hogman: non-pen traffic returns `DIRECT` (on Chrome/Brave/Edge) or passes through untouched (on Firefox), so it continues riding through your VPN as normal.
 

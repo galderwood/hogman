@@ -19,14 +19,24 @@ use crate::{NetError, PreflightError, ensure_crypto_provider};
 
 #[test]
 fn pen_endpoint_config_debug_masks_secrets() {
-    let cfg = PenEndpointConfig::new(
+    let mut cfg = PenEndpointConfig::new(
         [1u8; 32],
         [0xAA; 32],
         vec![Url::parse("https://relay-1.example.com").unwrap()],
     );
+    cfg.proxy_url =
+        Some(Url::parse("https://alice:topsecretpw@proxy.example.com:8443").unwrap());
     let dbg = format!("{cfg:?}");
     assert!(!dbg.contains("170, 170"));
     assert!(dbg.contains("<redacted>"));
+    assert!(
+        dbg.contains("https://***@proxy.example.com:8443"),
+        "expected redacted proxy_url in Debug: {dbg}"
+    );
+    assert!(
+        !dbg.contains("alice") && !dbg.contains("topsecretpw"),
+        "PenEndpointConfig Debug leaked proxy credentials: {dbg}"
+    );
 }
 
 #[tokio::test]
@@ -210,10 +220,12 @@ async fn preflight_rejects_https_and_socks_proxies_without_connecting_or_leaking
     let remote_https_relay = Url::parse("https://relay.example.invalid:443").unwrap();
     let remote_http_relay = Url::parse("http://relay.example.invalid:80").unwrap();
 
+    // Unsupported SOCKS schemes and remote credentialed plaintext http:// proxies MUST fail
+    // closed without ever opening a TCP connection or leaking credentials.
     for proxy_raw in [
-        format!("https://user:secret@{trap_addr}"),
         format!("socks5://user:secret@{trap_addr}"),
         format!("socks5h://user:secret@{trap_addr}"),
+        "http://user:secret@proxy.example.invalid:8080".to_owned(),
     ] {
         let proxy_url = Url::parse(&proxy_raw).unwrap();
         for relay in [&remote_https_relay, &remote_http_relay] {
@@ -226,14 +238,14 @@ async fn preflight_rejects_https_and_socks_proxies_without_connecting_or_leaking
                 Duration::from_secs(2),
             )
             .await
-            .expect_err("HTTPS/SOCKS proxy preflight must fail closed");
+            .expect_err("SOCKS or remote credentialed HTTP proxy preflight must fail closed");
             assert!(
                 matches!(err, PreflightError::InvalidUrl(_)),
                 "expected InvalidUrl for {proxy_raw}, got {err:?}"
             );
             assert!(
-                !err.to_string().contains("secret"),
-                "preflight error leaked proxy password: {err}"
+                !err.to_string().contains("secret") && !err.to_string().contains("user"),
+                "preflight error leaked proxy credentials: {err}"
             );
         }
     }
@@ -243,7 +255,7 @@ async fn preflight_rejects_https_and_socks_proxies_without_connecting_or_leaking
     accept_task.abort();
     assert!(
         !connected.load(std::sync::atomic::Ordering::SeqCst),
-        "preflight MUST NEVER connect to or send Proxy-Authorization to an https:// or socks*:// proxy"
+        "preflight MUST NEVER connect to or send Proxy-Authorization to a rejected proxy"
     );
 }
 
@@ -841,4 +853,356 @@ async fn alpn_stream_udp_to_tcp_transition_does_not_fail_with_0rtt_transport_par
 
     client_ep.shutdown().await;
     host_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn t50_managed_endpoint_rejects_invalid_proxy_url_without_leaking_credentials() {
+    ensure_crypto_provider();
+    let relay = Url::parse("https://relay.example.invalid:443").unwrap();
+
+    for bad_proxy in [
+        "socks5://alice:supersecret@127.0.0.1:1080",
+        "http://alice:supersecret@proxy.example.invalid:8080",
+        "https://alice:supersecret@proxy.example.invalid:8443/?q=1",
+        "ftp://alice:supersecret@proxy.example.invalid:21",
+    ] {
+        let mut cfg = PenEndpointConfig::new([0x50; 32], [0x51; 32], vec![relay.clone()]);
+        cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        cfg.proxy_url = Some(Url::parse(bad_proxy).unwrap());
+
+        let err = ManagedPenEndpoint::bind(cfg)
+            .await
+            .expect_err(&format!("invalid proxy {bad_proxy} must fail closed"));
+        assert!(
+            matches!(err, NetError::RelayPolicy(_)),
+            "expected NetError::RelayPolicy for {bad_proxy}, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("alice") && !msg.contains("supersecret"),
+            "RelayPolicy error leaked credentials: {msg}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t50_managed_endpoint_wires_proxy_url_to_iroh_and_bypasses_for_loopback_relays() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    ensure_crypto_provider();
+
+    // 1. Capturing HTTP CONNECT proxy for non-loopback relay target.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<String>();
+    let seen_tx = Arc::new(tokio::sync::Mutex::new(Some(seen_tx)));
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = proxy_listener.accept().await {
+            let tx_slot = Arc::clone(&seen_tx);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = sock.read(&mut buf).await
+                    && n > 0
+                {
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some(tx) = tx_slot.lock().await.take() {
+                        let _ = tx.send(head);
+                    }
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+
+    let mut cfg = PenEndpointConfig::new(
+        [0x52; 32],
+        [0x53; 32],
+        vec![Url::parse("https://relay-proxy-test.example.invalid:443").unwrap()],
+    );
+    cfg.ca_mode = CaRootMode::Embedded {
+        extra_roots: Vec::new(),
+    };
+    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.relay_quic_port = None;
+    cfg.proxy_url = Some(Url::parse(&format!("http://{proxy_addr}")).unwrap());
+
+    let ep = ManagedPenEndpoint::bind(cfg)
+        .await
+        .expect("bind endpoint with corporate proxy");
+
+    let first_req = tokio::time::timeout(Duration::from_secs(5), seen_rx)
+        .await
+        .expect("iroh endpoint must dial configured corporate proxy for non-loopback relay")
+        .expect("proxy task delivered captured request");
+    assert!(
+        first_req.contains("CONNECT relay-proxy-test.example.invalid:443"),
+        "expected HTTP CONNECT for relay host via iroh proxy_url, got: {first_req:?}"
+    );
+    ep.shutdown().await;
+    proxy_task.abort();
+
+    // 2. Loopback relay MUST bypass corporate proxy (zero hits on trap proxy).
+    let trap_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trap_proxy_addr = trap_proxy.local_addr().unwrap();
+    let trap_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let trap_hits_bg = Arc::clone(&trap_hits);
+    let trap_task = tokio::spawn(async move {
+        while trap_proxy.accept().await.is_ok() {
+            trap_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let loopback_relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let loopback_relay_addr = loopback_relay.local_addr().unwrap();
+    let relay_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let relay_hits_bg = Arc::clone(&relay_hits);
+    let relay_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = loopback_relay.accept().await {
+            relay_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+
+    let mut loopback_cfg = PenEndpointConfig::new(
+        [0x54; 32],
+        [0x55; 32],
+        vec![Url::parse(&format!("http://{loopback_relay_addr}")).unwrap()],
+    );
+    loopback_cfg.allow_insecure_http = true;
+    loopback_cfg.ca_mode = CaRootMode::Embedded {
+        extra_roots: Vec::new(),
+    };
+    loopback_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    loopback_cfg.relay_quic_port = None;
+    loopback_cfg.proxy_url = Some(Url::parse(&format!("http://{trap_proxy_addr}")).unwrap());
+
+    let loopback_ep = ManagedPenEndpoint::bind(loopback_cfg)
+        .await
+        .expect("bind endpoint with loopback relay + proxy");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        trap_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "loopback relay MUST bypass corporate proxy"
+    );
+    loopback_ep.shutdown().await;
+    trap_task.abort();
+    relay_task.abort();
+}
+
+#[tokio::test]
+async fn t50_preflight_https_tls_to_proxy_200_407_unknown_issuer_and_remote_http_creds_rejected() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    ensure_crypto_provider();
+
+    // 1. Mock HTTPS relay serving `/ping` -> 200 OK with self-signed cert for `relay.example.invalid`.
+    let relay_cert =
+        rcgen::generate_simple_self_signed(vec!["relay.example.invalid".to_string()]).unwrap();
+    let relay_cert_der = CertificateDer::from(relay_cert.cert.der().to_vec());
+    let relay_key_der =
+        rustls_pki_types::PrivateKeyDer::try_from(relay_cert.signing_key.serialize_der()).unwrap();
+    let relay_tls_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![relay_cert_der.clone()], relay_key_der)
+        .unwrap(),
+    );
+    let relay_acceptor = tokio_rustls::TlsAcceptor::from(relay_tls_cfg);
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let relay_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = relay_listener.accept().await {
+            let acceptor = relay_acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(tls) = acceptor.accept(stream).await {
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        let status = if req.uri().path() == "/ping" {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::NOT_FOUND
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(status)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = server_http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                }
+            });
+        }
+    });
+
+    // 2. Mock HTTPS TLS-to-proxy CONNECT server on `127.0.0.1:0` requiring Basic auth inside TLS.
+    let proxy_cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let proxy_cert_der = CertificateDer::from(proxy_cert.cert.der().to_vec());
+    let proxy_key_der =
+        rustls_pki_types::PrivateKeyDer::try_from(proxy_cert.signing_key.serialize_der()).unwrap();
+    let proxy_tls_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![proxy_cert_der.clone()], proxy_key_der)
+        .unwrap(),
+    );
+    let proxy_acceptor = tokio_rustls::TlsAcceptor::from(proxy_tls_cfg);
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    // "corpuser:t50secret" base64 = "Y29ycHVzZXI6dDUwc2VjcmV0"
+    let expected_auth = "Basic Y29ycHVzZXI6dDUwc2VjcmV0";
+    let saw_valid_auth = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_valid_auth_bg = Arc::clone(&saw_valid_auth);
+
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = proxy_listener.accept().await {
+            let acceptor = proxy_acceptor.clone();
+            let saw_auth = Arc::clone(&saw_valid_auth_bg);
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let Ok(n) = tls.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&req_buf);
+                let has_expected_auth = head.lines().any(|line| {
+                    line.to_ascii_lowercase().starts_with("proxy-authorization:")
+                        && line.contains(expected_auth)
+                });
+                if !has_expected_auth {
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"corp\"\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                    let _ = tls.shutdown().await;
+                    return;
+                }
+                saw_auth.store(true, std::sync::atomic::Ordering::SeqCst);
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(relay_addr).await else {
+                    return;
+                };
+                let _ = tls
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+                let _ = tokio::io::copy_bidirectional(&mut tls, &mut upstream).await;
+            });
+        }
+    });
+
+    let remote_relay = Url::parse("https://relay.example.invalid:443").unwrap();
+    let valid_https_proxy =
+        Url::parse(&format!("https://corpuser:t50secret@{proxy_addr}")).unwrap();
+    let wrong_creds_https_proxy =
+        Url::parse(&format!("https://corpuser:wrongpass@{proxy_addr}")).unwrap();
+
+    // Case A: Untrusted outer proxy CA -> TlsUnknownIssuer (without leaking creds).
+    let err_untrusted = preflight_relay_ping(
+        &remote_relay,
+        Some(&valid_https_proxy),
+        &CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .expect_err("untrusted https proxy cert must return TlsUnknownIssuer");
+    assert!(
+        matches!(err_untrusted, PreflightError::TlsUnknownIssuer { .. }),
+        "expected TlsUnknownIssuer, got {err_untrusted:?}"
+    );
+    assert!(
+        !err_untrusted.to_string().contains("corpuser")
+            && !err_untrusted.to_string().contains("t50secret"),
+        "TlsUnknownIssuer leaked credentials: {err_untrusted}"
+    );
+
+    // Case B: Trusted outer proxy CA + wrong credentials -> 407 ProxyAuthRequired (inside TLS).
+    let err_407 = preflight_relay_ping(
+        &remote_relay,
+        Some(&wrong_creds_https_proxy),
+        &CaRootMode::CustomRootsOnly(vec![proxy_cert_der.clone(), relay_cert_der.clone()]),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect_err("wrong creds must return 407");
+    assert!(
+        matches!(err_407, PreflightError::ProxyAuthRequired { .. }),
+        "expected ProxyAuthRequired, got {err_407:?}"
+    );
+    assert!(
+        !err_407.to_string().contains("corpuser") && !err_407.to_string().contains("wrongpass"),
+        "407 error leaked credentials: {err_407}"
+    );
+
+    // Case C: Trusted outer proxy CA + trusted inner relay CA + valid creds -> 200 OK, via_proxy == true!
+    let report = preflight_relay_ping(
+        &remote_relay,
+        Some(&valid_https_proxy),
+        &CaRootMode::CustomRootsOnly(vec![proxy_cert_der, relay_cert_der]),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("TLS-to-proxy https:// preflight must succeed");
+    assert_eq!(report.status, 200);
+    assert!(report.via_proxy);
+    assert!(
+        saw_valid_auth.load(std::sync::atomic::Ordering::SeqCst),
+        "https:// proxy must have received Basic Proxy-Authorization strictly inside TLS"
+    );
+
+    // Case D: Remote plaintext http:// proxy with credentials -> rejected before TCP dial!
+    let remote_http_creds =
+        Url::parse("http://corpuser:t50secret@proxy.example.invalid:8080").unwrap();
+    let err_remote_http = preflight_relay_ping(
+        &remote_relay,
+        Some(&remote_http_creds),
+        &CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        },
+        Duration::from_secs(2),
+    )
+    .await
+    .expect_err("remote http:// proxy with credentials must be rejected");
+    assert!(
+        matches!(err_remote_http, PreflightError::InvalidUrl(_)),
+        "expected InvalidUrl, got {err_remote_http:?}"
+    );
+    assert!(
+        !err_remote_http.to_string().contains("corpuser")
+            && !err_remote_http.to_string().contains("t50secret"),
+        "error leaked credentials: {err_remote_http}"
+    );
+
+    proxy_task.abort();
+    relay_task.abort();
 }

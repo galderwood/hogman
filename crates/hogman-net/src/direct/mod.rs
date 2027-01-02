@@ -19,14 +19,18 @@ use std::fmt;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use iroh::endpoint::{ConnectOptions, ConnectingError, Connection, ConnectionError, PathEvent, VarInt};
+use iroh::endpoint::{
+    ConnectOptions, ConnectingError, Connection, ConnectionError, PathEvent, SendStream, VarInt,
+};
 use iroh::{Endpoint, EndpointAddr};
+use noq::StreamAffinity;
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
 use crate::{NetError, Result};
 
+pub use iroh::endpoint::PathId;
 pub use monitor::{
     DirectOnlyDenied, DirectOnlyGuard, DirectPathMonitor, WEB_DIRECT_ONLY_STOP_CODE,
 };
@@ -43,9 +47,57 @@ pub const DIRECT_CLOSE_CODE_RELAY_FALLBACK: u32 = 0x4741_4D01;
 /// Application QUIC close code sent when the 5 s direct-path barrier times out.
 pub const DIRECT_CLOSE_CODE_BARRIER_TIMEOUT: u32 = 0x4741_4D02;
 
+/// Returns the [`PathId`] of `conn`'s currently selected direct IP path, if any.
+pub fn selected_direct_path_id(conn: &Connection) -> Option<PathId> {
+    conn.paths()
+        .iter()
+        .find(|p| p.is_selected() && p.is_ip())
+        .map(|p| p.id())
+}
+
 /// Returns `true` iff `conn` currently has a selected direct IP path.
 pub fn is_direct_selected(conn: &Connection) -> bool {
-    conn.paths().iter().any(|p| p.is_selected() && p.is_ip())
+    selected_direct_path_id(conn).is_some()
+}
+
+/// Pins a QUIC [`SendStream`] so its `STREAM` frames may ONLY be scheduled on `path_id`
+/// (`noq::StreamAffinity::Sticky(path_id)`).
+pub fn pin_send_stream_to_path(send: &SendStream, path_id: PathId) -> Result<()> {
+    send.set_affinity(StreamAffinity::Sticky(path_id))
+        .map_err(|err| {
+            NetError::Connection(format!(
+                "failed pinning send stream to direct path {path_id}: {err}"
+            ))
+        })
+}
+
+/// Immediately blocks a QUIC [`SendStream`] from scheduling any further `STREAM` frames on
+/// any path (`noq::StreamAffinity::Block`).
+pub fn block_send_stream(send: &SendStream) -> Result<()> {
+    send.set_affinity(StreamAffinity::Block).map_err(|err| {
+        NetError::Connection(format!("failed blocking send stream affinity: {err}"))
+    })
+}
+
+/// Atomically pins `send` to `conn`'s currently selected direct IP path via
+/// `StreamAffinity::Sticky(path_id)` and performs a post-pin freshness check.
+///
+/// Fails closed (setting `StreamAffinity::Block` and returning [`NetError::DirectPathRequired`])
+/// if no direct IP path is selected or if `conn` closed / lost that direct path while pinning.
+pub fn pin_send_stream_to_direct_path(conn: &Connection, send: &SendStream) -> Result<PathId> {
+    let Some(path_id) = selected_direct_path_id(conn) else {
+        let _ = send.set_affinity(StreamAffinity::Block);
+        return Err(NetError::DirectPathRequired);
+    };
+    if send.set_affinity(StreamAffinity::Sticky(path_id)).is_err() {
+        let _ = send.set_affinity(StreamAffinity::Block);
+        return Err(NetError::DirectPathRequired);
+    }
+    if conn.close_reason().is_some() || selected_direct_path_id(conn) != Some(path_id) {
+        let _ = send.set_affinity(StreamAffinity::Block);
+        return Err(NetError::DirectPathRequired);
+    }
+    Ok(path_id)
 }
 
 /// Returns `true` iff `conn` currently has ANY open non-IP (e.g. relay or custom) path,

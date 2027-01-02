@@ -75,7 +75,6 @@ fn sample_pen_status(slug: &str, gid: String, peer_id: String) -> PenStatusView 
         orphaned_share_slugs: Vec::new(),
         self_revokes_since_gmk_rotation: 0,
         staged_recovery_keys: Vec::new(),
-        cert_grant_status: None,
         errors: Vec::new(),
         warnings: Vec::new(),
     }
@@ -229,7 +228,6 @@ fn clap_parses_all_v2_subcommands() {
             "myfarm",
             "--handle",
             "alice",
-            "--server",
             "--offline",
             "--no-service",
             "--no-browser-setup",
@@ -294,7 +292,6 @@ fn clap_parses_all_v2_subcommands() {
             "maintenance at 5",
             "--pen",
             "myfarm",
-            "--pin",
         ],
         vec![
             "hogman",
@@ -365,8 +362,6 @@ fn clap_parses_all_v2_subcommands() {
             "myfarm",
             "--server",
             "0000000000000000000000000000000000000000000000000000000000000000",
-            "--ttl-days",
-            "30",
         ],
         vec![
             "hogman",
@@ -468,7 +463,8 @@ fn clap_parses_all_v2_subcommands() {
             "homelab",
         ],
         vec!["hogman", "apply"],
-        vec!["hogman", "apply", "hogman.toml", "--pen", "homelab", "--dry-run", "--prune"],
+        vec!["hogman", "apply", "hogman.toml", "--pen", "homelab", "--dry-run"],
+        vec!["hogman", "apply", "hogman.toml", "-y"],
         vec![
             "hogman", "share", "url", "--pen", "myfarm", "--share", "photos",
         ],
@@ -493,29 +489,35 @@ fn clap_parses_all_v2_subcommands() {
             "--peer",
             "0000000000000000000000000000000000000000000000000000000000000000",
         ],
+        vec!["hogman", "pen", "recover"],
         vec!["hogman", "pen", "recover", "--pen", "myfarm"],
+        vec!["hogman", "pen", "recover", "--pen", "myfarm", "--stolen"],
         vec![
             "hogman",
             "pen",
             "recover",
             "--pen",
             "myfarm",
-            "--keep-device",
-            "0000000000000000000000000000000000000000000000000000000000000000",
-        ],
-        vec![
-            "hogman",
-            "pen",
-            "recover",
-            "--pen",
-            "myfarm",
-            "--keep-all-others",
             "--revoke",
             "0000000000000000000000000000000000000000000000000000000000000000",
         ],
+        vec!["hogman", "pen", "recover", "--pen", "myfarm", "--revoke-none"],
         vec!["hogman", "pen", "recover", "--pen", "myfarm", "--dry-run"],
-        vec!["hogman", "pen", "recover", "--pen", "myfarm", "--yes"],
-        vec!["hogman", "pen", "recover", "--pen", "myfarm", "-y"],
+        vec!["hogman", "pen", "recover", "--pen", "myfarm", "--stolen", "--yes"],
+        vec!["hogman", "pen", "recover", "--pen", "myfarm", "--stolen", "-y"],
+        vec![
+            "hogman",
+            "pen",
+            "recover",
+            "--registry",
+            "https://registry.example",
+            "--handle",
+            "alice",
+            "--device-name",
+            "newbox",
+            "--stolen",
+            "--yes",
+        ],
         vec!["hogman", "pen", "leave", "myfarm", "--yes"],
         vec!["hogman", "pen", "lock", "--pen", "myfarm"],
         vec!["hogman", "pen", "unlock", "--pen", "myfarm"],
@@ -523,7 +525,6 @@ fn clap_parses_all_v2_subcommands() {
         vec!["hogman", "pen", "passwd", "--pen", "myfarm"],
         vec!["hogman", "pen", "rename", "old", "new"],
         vec!["hogman", "pen", "restore", "old"],
-        vec!["hogman", "pen", "renew", "--pen", "myfarm"],
         vec!["hogman", "doctor"],
         vec!["hogman", "doctor", "--fix"],
         vec!["hogman", "native-host"],
@@ -574,7 +575,7 @@ fn clap_parses_all_v2_subcommands() {
     }
 
     for argv in [
-        // #4371: --is-host is replaced by --server.
+        // #4371: --is-host is replaced; D-136: dead hidden `init --server` and `--client-only` on all 5 commands are rejected.
         vec![
             "hogman",
             "init",
@@ -584,6 +585,33 @@ fn clap_parses_all_v2_subcommands() {
             "alice",
             "--is-host",
         ],
+        vec![
+            "hogman",
+            "init",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--server",
+        ],
+        vec![
+            "hogman",
+            "init",
+            "--pen",
+            "myfarm",
+            "--handle",
+            "alice",
+            "--client-only",
+        ],
+        vec!["hogman", "open", "--pen", "myfarm", "--client-only"],
+        vec![
+            "hogman",
+            "knock",
+            "hgd1.aaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccccc",
+            "--client-only",
+        ],
+        vec!["hogman", "inbox", "approve", "--pen", "myfarm", "--client-only"],
+        vec!["hogman", "pen", "recover", "--pen", "myfarm", "--client-only"],
         // #4375: inbox approve MUST NOT accept --is-host or --server (role comes from verified enc_meta).
         vec!["hogman", "inbox", "approve", "--pen", "myfarm", "--is-host"],
         vec!["hogman", "inbox", "approve", "--pen", "myfarm", "--server"],
@@ -847,7 +875,7 @@ fn clap_parses_all_v2_subcommands() {
         );
     }
 
-    // Verify `issue-grant` and `pen renew --ttl-days` parse cleanly.
+    // Verify `issue-grant` parses without `--ttl-days`, rejects `--ttl-days`, and `pen renew` is rejected (D-135).
     let ig_default = Cli::try_parse_from([
         "hogman",
         "issue-grant",
@@ -855,44 +883,42 @@ fn clap_parses_all_v2_subcommands() {
         "myfarm",
         "--server",
         "nas",
-        "--ttl-days",
-        "7",
     ])
     .expect("parse issue-grant");
     match ig_default.command {
-        Commands::IssueGrant { ttl_days, .. } => {
-            assert_eq!(ttl_days, 7);
-        }
-        other => panic!("unexpected command: {other:?}"),
-    }
-    let gr_default = Cli::try_parse_from(["hogman", "pen", "renew", "--pen", "myfarm"])
-        .expect("parse default pen renew");
-    match gr_default.command {
-        Commands::Pen {
-            action: PenCommand::Renew { ttl_days, .. },
+        Commands::IssueGrant {
+            pen,
+            server,
+            offline,
         } => {
-            assert_eq!(ttl_days, 90, "pen renew must default --ttl-days to 90");
+            assert_eq!(pen, "myfarm");
+            assert_eq!(server, "nas");
+            assert!(!offline);
         }
         other => panic!("unexpected command: {other:?}"),
     }
-    let gr_custom = Cli::try_parse_from([
-        "hogman",
-        "pen",
-        "renew",
-        "--pen",
-        "myfarm",
-        "--ttl-days",
-        "14",
-    ])
-    .expect("parse custom ttl pen renew");
-    match gr_custom.command {
-        Commands::Pen {
-            action: PenCommand::Renew { ttl_days, .. },
-        } => {
-            assert_eq!(ttl_days, 14, "pen renew must accept custom --ttl-days");
-        }
-        other => panic!("unexpected command: {other:?}"),
-    }
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "issue-grant",
+            "--pen",
+            "myfarm",
+            "--server",
+            "nas",
+            "--ttl-days",
+            "7",
+        ])
+        .is_err(),
+        "issue-grant must reject removed --ttl-days flag"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "renew", "--pen", "myfarm"]).is_err(),
+        "removed `hogman pen renew` must fail clap parsing"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "renew"]).is_err(),
+        "removed bare `hogman pen renew` must fail clap parsing"
+    );
 }
 
 #[test]
@@ -1597,7 +1623,7 @@ async fn phase2b_pen_use_lifecycle_and_local_relays_isolation() {
 
     // Initialize two offline server pens (`alpha` and `beta`).
     for slug in ["alpha", "beta"] {
-        init_offline_pen(&state_dir, slug, "alice", "alice-srv", &["--server"]).await;
+        init_offline_pen(&state_dir, slug, "alice", "alice-srv", &[]).await;
     }
 
     // Verify `config.relays` was NEVER owner-signed into DirectorySnapshot on `init`!
@@ -2100,6 +2126,7 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             "hogman inbox approve" => 4,
             "hogman knock" => 5,
             "hogman open" => 5,
+            "hogman pen recover" => 5,
             "hogman init" => 4,
             "hogman doctor" => 4,
             _ => 3,
@@ -2356,8 +2383,9 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         "hidden flags must continue to parse cleanly"
     );
 
-    // Verify `pen recover --help` exposes only `--pen`, `--keep-device`, `--dry-run` (<= 3 visible
-    // flags) while keeping advanced/non-interactive flags hidden yet parseable.
+    // Verify `pen recover --help` exposes `--pen`, `--stolen`, `--revoke`, `--revoke-none`,
+    // `--dry-run`, removes legacy `--keep-device` / `--keep-all-others` / `--revoke-all-others`,
+    // and keeps advanced/blank-machine flags hidden yet parseable (`D-134`).
     let recover_help = root
         .find_subcommand_mut("pen")
         .unwrap()
@@ -2365,22 +2393,30 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         .unwrap()
         .render_help()
         .to_string();
-    for visible_recover in ["--pen", "--keep-device", "--dry-run"] {
+    for visible_recover in ["--pen", "--stolen", "--revoke", "--revoke-none", "--dry-run"] {
         assert!(
             recover_help.contains(visible_recover),
             "pen recover --help must show {visible_recover}:\n{recover_help}"
         );
     }
-    for hidden_recover in [
-        "--revoke",
-        "--yes",
+    for absent_or_hidden_recover in [
+        "--keep-device",
         "--keep-all-others",
+        "--revoke-all-others",
+        "--yes",
+        "--registry",
+        "--handle",
+        "--device-name",
+        "--client-only",
         "--authority-log",
         "--offline",
+        "--lock",
+        "--no-lock",
+        "--clear-retired-handles",
     ] {
         assert!(
-            !recover_help.contains(hidden_recover),
-            "hidden pen recover flag {hidden_recover} leaked into pen recover --help:\n{recover_help}"
+            !recover_help.contains(absent_or_hidden_recover),
+            "removed or hidden pen recover flag {absent_or_hidden_recover} leaked into pen recover --help:\n{recover_help}"
         );
     }
     match Cli::try_parse_from(["hogman", "pen", "recover", "--pen", "myfarm", "--dry-run"])
@@ -2390,22 +2426,117 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         Commands::Pen {
             action: PenCommand::Recover(args),
         } => {
+            assert_eq!(args.pen.as_deref(), Some("myfarm"));
             assert!(args.dry_run);
             assert!(!args.yes);
+            assert!(!args.stolen);
+            assert!(!args.revoke_none);
+            assert!(args.revoke.is_empty());
         }
         other => panic!("unexpected: {other:?}"),
     }
-    match Cli::try_parse_from(["hogman", "pen", "recover", "--pen", "myfarm", "-y"])
+    match Cli::try_parse_from(["hogman", "pen", "recover", "--stolen", "-y"])
         .unwrap()
         .command
     {
         Commands::Pen {
             action: PenCommand::Recover(args),
         } => {
+            assert_eq!(args.pen, None);
             assert!(!args.dry_run);
             assert!(args.yes);
+            assert!(args.stolen);
         }
         other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn d134_cli_pen_recover_help_visibility_and_removed_flags_rejected() {
+    use clap::CommandFactory;
+
+    let mut root = Cli::command();
+    let recover_help = root
+        .find_subcommand_mut("pen")
+        .unwrap()
+        .find_subcommand_mut("recover")
+        .unwrap()
+        .render_help()
+        .to_string();
+    for visible in ["--pen", "--stolen", "--revoke", "--revoke-none", "--dry-run"] {
+        assert!(
+            recover_help.contains(visible),
+            "expected visible flag {visible} in help:\n{recover_help}"
+        );
+    }
+    for removed in ["--keep-device", "--keep-all-others", "--revoke-all-others"] {
+        assert!(
+            !recover_help.contains(removed),
+            "removed flag {removed} must not appear in help:\n{recover_help}"
+        );
+    }
+    let pk = "00".repeat(32);
+    // Removed flags MUST fail to parse!
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "recover", "--keep-device", &pk]).is_err(),
+        "--keep-device must be rejected by clap"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "recover", "--keep-all-others"]).is_err(),
+        "--keep-all-others must be rejected by clap"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "recover", "--revoke-all-others"]).is_err(),
+        "--revoke-all-others must be rejected by clap"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "recover", "--client-only"]).is_err(),
+        "--client-only must be rejected by clap (D-136)"
+    );
+    // Mutually exclusive mode combinations MUST fail to parse!
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "recover", "--stolen", "--revoke", &pk]).is_err()
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "recover", "--stolen", "--revoke-none"]).is_err()
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "pen", "recover", "--revoke", &pk, "--revoke-none"])
+            .is_err()
+    );
+    // Hidden flags must parse cleanly!
+    match Cli::try_parse_from([
+        "hogman",
+        "pen",
+        "recover",
+        "--registry",
+        "https://registry.example",
+        "--handle",
+        "boss",
+        "--device-name",
+        "rescue-mac",
+        "--stolen",
+        "--yes",
+        "--clear-retired-handles",
+    ])
+    .expect("hidden recover flags must parse")
+    .command
+    {
+        Commands::Pen {
+            action: PenCommand::Recover(args),
+        } => {
+            assert_eq!(args.pen, None);
+            assert_eq!(
+                args.registry.as_ref().map(|u| u.as_str()),
+                Some("https://registry.example/")
+            );
+            assert_eq!(args.handle.as_deref(), Some("boss"));
+            assert_eq!(args.device_name.as_deref(), Some("rescue-mac"));
+            assert!(args.stolen);
+            assert!(args.yes);
+            assert!(args.clear_retired_handles);
+        }
+        other => panic!("unexpected command: {other:?}"),
     }
 }
 
@@ -2671,7 +2802,7 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
         &rec_vault,
         "s12rec",
         &known_phrase,
-        crate::ops::RecoveryRevocationPolicy::default(),
+        crate::ops::RecoveryRevocationPolicy::Stolen,
         Some(&missing_log),
         true,
         false,
@@ -2692,7 +2823,7 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
         &rec_vault,
         "s12rec",
         &known_phrase,
-        crate::ops::RecoveryRevocationPolicy::default(),
+        crate::ops::RecoveryRevocationPolicy::Stolen,
         Some(&bad_json_log),
         true,
         false,
@@ -2717,7 +2848,7 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
             &rec_vault,
             "s12rec",
             &known_phrase,
-            crate::ops::RecoveryRevocationPolicy::default(),
+            crate::ops::RecoveryRevocationPolicy::Stolen,
             Some(&symlink_log),
             true,
             false,
@@ -2741,7 +2872,7 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
         &rec_vault,
         "s12rec",
         &known_phrase,
-        crate::ops::RecoveryRevocationPolicy::default(),
+        crate::ops::RecoveryRevocationPolicy::Stolen,
         Some(&oversize_log),
         true,
         false,
@@ -2819,24 +2950,84 @@ async fn low_status_rejects_symlink_and_world_readable_owner_key_file() {
 }
 
 #[tokio::test]
-async fn init_client_only_sets_founding_device_is_host_false() {
-    let tmp = TempStateDir::new("cli-init-client-only");
-    let dir = tmp.child("state");
+async fn d136_client_only_removed_from_all_cli_commands_and_init_defaults_to_host() {
+    use clap::CommandFactory;
 
+    // 1. Clap rejects `--client-only` on all 5 commands (`init`, `open`, `knock`, `inbox approve`, `pen recover`)
+    //    and rejects dead hidden `init --server`, while keeping `issue-grant --server` and hidden `knock --server`.
+    for bad_argv in [
+        vec!["hogman", "init", "--client-only"],
+        vec!["hogman", "init", "--pen", "p", "--handle", "alice", "--server"],
+        vec!["hogman", "open", "--client-only"],
+        vec!["hogman", "open", "--verify", "--client-only"],
+        vec!["hogman", "knock", "--client-only"],
+        vec!["hogman", "inbox", "approve", "--client-only"],
+        vec!["hogman", "pen", "recover", "--client-only"],
+    ] {
+        assert!(
+            Cli::try_parse_from(&bad_argv).is_err(),
+            "removed CLI flag must be rejected by clap: {bad_argv:?}"
+        );
+    }
+    assert!(
+        Cli::try_parse_from(["hogman", "issue-grant", "--pen", "myfarm", "--server", "nas"])
+            .is_ok(),
+        "`issue-grant --server <host>` must remain intact"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "knock", "--server"]).is_ok(),
+        "hidden `knock --server` no-op stays accepted for installer/hostd compatibility"
+    );
+
+    // 2. `--client-only` must not appear anywhere in `--help` for any of the 5 commands.
+    let mut root = Cli::command();
+    let helps = [
+        ("init", root.find_subcommand_mut("init").unwrap().render_help().to_string()),
+        ("open", root.find_subcommand_mut("open").unwrap().render_help().to_string()),
+        ("knock", root.find_subcommand_mut("knock").unwrap().render_help().to_string()),
+        (
+            "inbox approve",
+            root.find_subcommand_mut("inbox")
+                .unwrap()
+                .find_subcommand_mut("approve")
+                .unwrap()
+                .render_help()
+                .to_string(),
+        ),
+        (
+            "pen recover",
+            root.find_subcommand_mut("pen")
+                .unwrap()
+                .find_subcommand_mut("recover")
+                .unwrap()
+                .render_help()
+                .to_string(),
+        ),
+    ];
+    for (cmd_name, help_text) in helps {
+        assert!(
+            !help_text.contains("--client-only"),
+            "`--client-only` leaked into `{cmd_name} --help`:\n{help_text}"
+        );
+    }
+
+    // 3. Default `hogman init --offline` sets `is_host = true` on local record and Layer-0 authority log.
+    let tmp = TempStateDir::new("cli-init-default-host");
+    let dir = tmp.child("state");
     run_cli_args([
         "hogman", "--state-dir", dir.to_str().unwrap(), "--allow-insecure-http", "init",
-        "--pen", "clientpen", "--handle", "alice", "--device-name", "alice-laptop",
+        "--pen", "hostpen", "--handle", "alice", "--device-name", "alice-laptop",
         "--registry", "http://127.0.0.1:8080", "--relay", "http://127.0.0.1:3340",
-        "--client-only", "--offline",
+        "--offline", "--no-service", "--no-browser-setup",
     ])
     .await
-    .expect("init --client-only offline succeeds");
+    .expect("init offline succeeds");
 
     let mut store = ClientStore::open(dir).unwrap();
-    let rec = store.find_by_slug("clientpen").expect("pen stored").clone();
+    let rec = store.find_by_slug("hostpen").expect("pen stored").clone();
     assert!(
-        !rec.is_host,
-        "hogman init --client-only must set rec.is_host = false"
+        rec.is_host,
+        "hogman init must set rec.is_host = true on founding device"
     );
     let st = store
         .load_pen_authority_log(&rec.group_id)
@@ -2845,8 +3036,8 @@ async fn init_client_only_sets_founding_device_is_host_false() {
     assert!(
         st.active_devices()
             .iter()
-            .any(|(pk, d)| *pk == rec.device_pubkey && !d.is_host),
-        "hogman init --client-only must set is_host = false on founding device in authority log"
+            .any(|(pk, d)| *pk == rec.device_pubkey && d.is_host),
+        "hogman init must set is_host = true on founding device in authority log"
     );
 }
 
@@ -3103,7 +3294,7 @@ async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hint
             &store,
             "alpha",
             &wrong_phrase,
-            crate::ops::RecoveryRevocationPolicy::default(),
+            crate::ops::RecoveryRevocationPolicy::Stolen,
             None,
             true,
             false,
@@ -4382,7 +4573,7 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
     );
 
     // 2. Initialize an offline hosting pen.
-    init_offline_pen(&tmp, "lab", "alice", "box1", &["--server"]).await;
+    init_offline_pen(&tmp, "lab", "alice", "box1", &[]).await;
 
     let mut store = ClientStore::open(tmp.clone()).unwrap();
     let hot_kc = open_hot_keychain(&tmp).unwrap();
@@ -4647,12 +4838,16 @@ fn open_flags_verify_own_device_one_client_only_conflicts_and_budget() {
             "open --help must expose {expected}:\n{open_help}"
         );
     }
-    for hidden in ["--ttl", "--max-drops", "--one", "--client-only"] {
+    for hidden in ["--ttl", "--max-drops", "--one"] {
         assert!(
             !open_help.contains(&format!("  {hidden}")),
             "open --help must keep {hidden} out of the visible flag list:\n{open_help}"
         );
     }
+    assert!(
+        !open_help.contains("--client-only"),
+        "open --help must not mention removed --client-only flag:\n{open_help}"
+    );
     assert!(
         open_help.contains("auto-approves") && open_help.contains("Ctrl-C"),
         "open --help must include clear auto-approve warning in after_help:\n{open_help}"
@@ -4666,7 +4861,6 @@ fn open_flags_verify_own_device_one_client_only_conflicts_and_budget() {
             verify,
             show,
             one,
-            client_only,
             pen,
             ..
         } => {
@@ -4674,7 +4868,6 @@ fn open_flags_verify_own_device_one_client_only_conflicts_and_budget() {
             assert!(!verify);
             assert!(!show);
             assert!(!one);
-            assert!(!client_only);
             assert_eq!(pen.as_deref(), Some("myfarm"));
         }
         other => panic!("unexpected: {other:?}"),
@@ -4685,7 +4878,6 @@ fn open_flags_verify_own_device_one_client_only_conflicts_and_budget() {
         "--pen",
         "myfarm",
         "--one",
-        "--client-only",
         "--ttl",
         "10m",
     ])
@@ -4694,13 +4886,11 @@ fn open_flags_verify_own_device_one_client_only_conflicts_and_budget() {
     {
         Commands::Open {
             one,
-            client_only,
             ttl,
             max_drops,
             ..
         } => {
             assert!(one);
-            assert!(client_only);
             assert_eq!(ttl.as_deref(), Some("10m"));
             assert_eq!(max_drops, None);
         }
@@ -4724,6 +4914,7 @@ fn open_flags_verify_own_device_one_client_only_conflicts_and_budget() {
         vec!["hogman", "open", "--one", "--show"],
         vec!["hogman", "open", "--one", "--max", "2"],
         vec!["hogman", "open", "--one", "--own-device"],
+        vec!["hogman", "open", "--client-only"],
         vec!["hogman", "open", "--client-only", "--own-device"],
         vec!["hogman", "open", "--client-only", "--show"],
     ] {
@@ -4892,19 +5083,27 @@ fn pr3_cli_flag_cleanup_budget_after_help_and_list_subcommands() {
     );
     assert_eq!(
         count_visible_opts(root.find_subcommand("apply").unwrap()),
-        vec!["dry_run", "prune", "yes"]
+        vec!["dry_run", "yes"]
     );
     let apply_help = root
         .find_subcommand_mut("apply")
         .unwrap()
         .render_help()
         .to_string();
-    for flag in ["--dry-run", "--prune", "--yes"] {
+    for flag in ["--dry-run", "-y", "--yes"] {
         assert!(
             apply_help.contains(flag),
             "`hogman apply --help` must show {flag}:\n{apply_help}"
         );
     }
+    assert!(
+        !apply_help.contains("--prune"),
+        "`hogman apply --help` must NOT show removed --prune flag:\n{apply_help}"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "apply", "--prune"]).is_err(),
+        "removed `--prune` flag must be rejected by Clap"
+    );
     assert_eq!(
         count_visible_opts(root.find_subcommand("kick").unwrap()),
         vec!["pen", "device", "yes"]
@@ -5054,6 +5253,9 @@ fn d133_trimmed_root_help_exact_18_visible_4_hidden_and_16_removed_commands() {
         vec!["hogman", "pen", "policy", "demo", "--members-can-host", "off"],
         vec!["hogman", "pen", "relays", "demo"],
         vec!["hogman", "pen", "set-relays", "demo", "--clear"],
+        vec!["hogman", "pen", "renew"],
+        vec!["hogman", "pen", "renew", "--pen", "demo"],
+        vec!["hogman", "issue-grant", "--pen", "demo", "--server", "nas", "--ttl-days", "30"],
         vec!["hogman", "help", "--all"],
     ] {
         assert!(
@@ -5061,6 +5263,39 @@ fn d133_trimmed_root_help_exact_18_visible_4_hidden_and_16_removed_commands() {
             "removed command MUST fail clap parsing: {removed:?}"
         );
     }
+
+    // `hogman pen --help` must expose strictly the 11 visible `pen` subcommands (D-135 drops `renew`).
+    let pen_cmd = root.find_subcommand_mut("pen").unwrap();
+    let visible_pen_subs: BTreeSet<String> = pen_cmd
+        .get_subcommands()
+        .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+        .map(|s| s.get_name().to_owned())
+        .collect();
+    let expected_pen_subs: BTreeSet<String> = [
+        "list",
+        "use",
+        "rename",
+        "restore",
+        "lock",
+        "unlock",
+        "passwd",
+        "leave",
+        "delete",
+        "cancel-delete",
+        "recover",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(
+        visible_pen_subs, expected_pen_subs,
+        "`hogman pen --help` must expose strictly 11 visible subcommands (without `renew`)"
+    );
+    let pen_help = pen_cmd.render_help().to_string();
+    assert!(
+        !pen_help.contains("  renew ") && !pen_help.contains("cert grants"),
+        "`hogman pen --help` must not mention removed `renew` or cert grants:\n{pen_help}"
+    );
 
     // `hogman share remove` parses cleanly.
     match Cli::try_parse_from(["hogman", "share", "remove", "docs", "--pen", "demo"])
@@ -5104,7 +5339,6 @@ fn d133_trimmed_root_help_exact_18_visible_4_hidden_and_16_removed_commands() {
         "hogman status --sync",
         "hogman doctor --fix",
         "hogman service status",
-        "hogman pen renew",
     ] {
         assert!(
             doctor_help.contains(hint),
@@ -5112,7 +5346,9 @@ fn d133_trimmed_root_help_exact_18_visible_4_hidden_and_16_removed_commands() {
         );
     }
     assert!(
-        !doctor_help.contains("help --all") && !doctor_help.contains("browser-setup"),
+        !doctor_help.contains("help --all")
+            && !doctor_help.contains("browser-setup")
+            && !doctor_help.contains("pen renew"),
         "doctor --help must not mention removed commands:\n{doctor_help}"
     );
 
@@ -5141,7 +5377,8 @@ fn d133_trimmed_root_help_exact_18_visible_4_hidden_and_16_removed_commands() {
     assert!(
         warn_plain.contains("hogman status --sync")
             && warn_plain.contains("hogman doctor --fix")
-            && warn_plain.contains("hogman pen renew")
+            && warn_plain.contains("hogman service status")
+            && !warn_plain.contains("hogman pen renew")
             && !warn_plain.contains("help --all")
             && !warn_plain.contains("browser-setup"),
         "warning/failing doctor report must include updated maintenance footer:\n{warn_plain}"

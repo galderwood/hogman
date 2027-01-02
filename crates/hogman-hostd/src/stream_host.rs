@@ -1659,6 +1659,23 @@ impl StreamHostServer {
             return;
         }
 
+        // 5b. For `direct_only` services, pin `send` strictly to the selected direct IP path
+        //     (`StreamAffinity::Sticky(direct_path_id)`) BEFORE writing `StreamBindAck::ok()` or
+        //     any payload across all 3 branches (`http_identity`, `LoopbackAddr`, `UnixSocket`).
+        //     On error, reset/stop immediately without writing a denied ack over a relay path.
+        if service.direct_only()
+            && let Err(err) = pin_stream_host_send_to_direct_path(&conn, &send)
+        {
+            debug!(
+                %err,
+                service = %service.service(),
+                "ALPN_STREAM direct-only send stream pin failed; resetting without relay fallback"
+            );
+            let _ = send.reset(DIRECT_CLOSE_CODE_RELAY_FALLBACK);
+            let _ = recv.stop(DIRECT_CLOSE_CODE_RELAY_FALLBACK);
+            return;
+        }
+
         // 6. Enforce per-peer (8) and per-service (32) concurrent stream caps.
         let Some(_peer_permit) = service.acquire_peer_permit(peer) else {
             debug!(
@@ -2130,7 +2147,21 @@ impl StreamHostServer {
             || direct_loss_cancel.is_cancelled()
             || !is_direct_selected(conn.inner())
         {
-            send_denied_and_close(&mut send, &mut recv).await;
+            let _ = send.reset(DIRECT_CLOSE_CODE_RELAY_FALLBACK);
+            let _ = recv.stop(DIRECT_CLOSE_CODE_RELAY_FALLBACK);
+            return;
+        }
+
+        // Pin UDP control bi-stream send half strictly to the selected direct IP path
+        // BEFORE writing `StreamBindAck::ok()`.
+        if let Err(err) = pin_stream_host_send_to_direct_path(&conn, &send) {
+            debug!(
+                %err,
+                service = %service.service(),
+                "ALPN_STREAM UDP control send stream direct-path pin failed; resetting"
+            );
+            let _ = send.reset(DIRECT_CLOSE_CODE_RELAY_FALLBACK);
+            let _ = recv.stop(DIRECT_CLOSE_CODE_RELAY_FALLBACK);
             return;
         }
 
@@ -2813,6 +2844,120 @@ async fn splice_bidirectional_with_idle_timeout(
     }
 }
 
+#[inline]
+fn pin_stream_host_send_to_direct_path(
+    conn: &IrohPeerConnection,
+    send: &NetSendStream,
+) -> hogman_net::Result<hogman_net::direct::PathId> {
+    #[cfg(test)]
+    if direct_pin_test_hooks::is_forced_non_direct(conn.inner().stable_id(), conn.remote_peer_id())
+    {
+        let _ = send.block_sending();
+        return Err(hogman_net::NetError::DirectPathRequired);
+    }
+    let path_id = send.pin_to_direct_path(conn)?;
+    #[cfg(test)]
+    direct_pin_test_hooks::record_pin(
+        conn.inner().stable_id(),
+        conn.remote_peer_id(),
+        send.stream_id(),
+        path_id,
+    );
+    Ok(path_id)
+}
+
+#[cfg(test)]
+mod direct_pin_test_hooks {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Mutex, OnceLock};
+
+    use hogman_net::direct::PathId;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct RecordedDirectPin {
+        pub(super) conn_stable_id: usize,
+        pub(super) remote_peer_id: [u8; 32],
+        pub(super) stream_id: u64,
+        pub(super) path_id: PathId,
+    }
+
+    #[derive(Default)]
+    struct HookState {
+        pins_by_conn: HashMap<(usize, [u8; 32]), Vec<RecordedDirectPin>>,
+        forced_non_direct_conns: HashSet<(usize, [u8; 32])>,
+    }
+
+    fn state() -> &'static Mutex<HookState> {
+        static STATE: OnceLock<Mutex<HookState>> = OnceLock::new();
+        STATE.get_or_init(|| Mutex::new(HookState::default()))
+    }
+
+    pub(super) fn is_forced_non_direct(conn_stable_id: usize, remote_peer_id: [u8; 32]) -> bool {
+        state()
+            .lock()
+            .expect("direct_pin_test_hooks lock poisoned")
+            .forced_non_direct_conns
+            .contains(&(conn_stable_id, remote_peer_id))
+    }
+
+    pub(super) fn record_pin(
+        conn_stable_id: usize,
+        remote_peer_id: [u8; 32],
+        stream_id: u64,
+        path_id: PathId,
+    ) {
+        state()
+            .lock()
+            .expect("direct_pin_test_hooks lock poisoned")
+            .pins_by_conn
+            .entry((conn_stable_id, remote_peer_id))
+            .or_default()
+            .push(RecordedDirectPin {
+                conn_stable_id,
+                remote_peer_id,
+                stream_id,
+                path_id,
+            });
+    }
+
+    pub(super) fn pins_for_conn(
+        conn_stable_id: usize,
+        remote_peer_id: [u8; 32],
+    ) -> Vec<RecordedDirectPin> {
+        state()
+            .lock()
+            .expect("direct_pin_test_hooks lock poisoned")
+            .pins_by_conn
+            .get(&(conn_stable_id, remote_peer_id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(super) struct ForcePinFailGuard {
+        key: (usize, [u8; 32]),
+    }
+
+    impl ForcePinFailGuard {
+        pub(super) fn for_conn(conn_stable_id: usize, remote_peer_id: [u8; 32]) -> Self {
+            let key = (conn_stable_id, remote_peer_id);
+            state()
+                .lock()
+                .expect("direct_pin_test_hooks lock poisoned")
+                .forced_non_direct_conns
+                .insert(key);
+            Self { key }
+        }
+    }
+
+    impl Drop for ForcePinFailGuard {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = state().lock() {
+                guard.forced_non_direct_conns.remove(&self.key);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3119,5 +3264,249 @@ mod tests {
         drop(sess_b_udp);
         drop(eph_guard);
         assert!(reg.is_empty());
+    }
+
+    #[tokio::test]
+    async fn t51_stream_host_n7_direct_only_pins_host_send_half_and_fails_closed_while_relayed_unpinned()
+    {
+        use hogman_dag::test_support::DagFixture;
+        use hogman_net::direct::selected_direct_path_id;
+        use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
+        use hogman_net::stream::exchange_stream_bind;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        hogman_net::ensure_crypto_provider();
+        let mut fx = DagFixture::new_pen_with_options("t51n7pen", true, false);
+        let client_dev = fx.add_device(false);
+        let client_sk = client_dev.sk;
+
+        // Loopback TCP echo backend.
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut host_ep_cfg = PenEndpointConfig::new(
+            *fx.group_id.as_bytes(),
+            *fx.initial_device_sk.as_bytes(),
+            Vec::new(),
+        );
+        host_ep_cfg.allow_relay_disabled = true;
+        host_ep_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        host_ep_cfg.alpns = vec![ALPN_STREAM.to_vec()];
+        host_ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let host_ep = ManagedPenEndpoint::bind(host_ep_cfg).await.unwrap();
+
+        let mut cli_ep_cfg = PenEndpointConfig::new(
+            *fx.group_id.as_bytes(),
+            *client_sk.as_bytes(),
+            Vec::new(),
+        );
+        cli_ep_cfg.allow_relay_disabled = true;
+        cli_ep_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        cli_ep_cfg.alpns = Vec::new();
+        cli_ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let cli_ep = ManagedPenEndpoint::bind(cli_ep_cfg).await.unwrap();
+
+        let acl = AclController::new(
+            fx.state.clone(),
+            fx.initial_device_sk.public_key(),
+            Some(Ed25519SecretKey::from_bytes(
+                *fx.initial_device_sk.as_bytes(),
+            )),
+        )
+        .unwrap();
+        let dial_guard = DialGuard::new();
+        let registry = StreamHostRegistry::new();
+        let allowed = AllowedPeers::Explicit(HashSet::from([client_sk.public_key()]));
+
+        let _direct_reg = registry
+            .register(
+                StreamServiceSpec::new(
+                    "direct-echo",
+                    StreamTarget::LoopbackAddr(echo_addr),
+                    allowed.clone(),
+                ),
+                &dial_guard,
+            )
+            .unwrap();
+        let mut relayed_spec = StreamServiceSpec::new(
+            "relayed-echo",
+            StreamTarget::LoopbackAddr(echo_addr),
+            allowed,
+        );
+        relayed_spec.direct_only = false;
+        let _relayed_reg = registry.register(relayed_spec, &dial_guard).unwrap();
+
+        let stream_host = StreamHostServer::new(acl, Arc::clone(&registry), dial_guard, "t51n7pen");
+        let host_cancel = CancellationToken::new();
+        let (conn_info_tx, mut conn_info_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(usize, hogman_net::direct::PathId)>();
+
+        let accept_ep = Arc::clone(&host_ep);
+        let accept_host = Arc::clone(&stream_host);
+        let accept_cancel = host_cancel.clone();
+        let host_accept_task = tokio::spawn(async move {
+            loop {
+                let incoming = tokio::select! {
+                    biased;
+                    _ = accept_cancel.cancelled() => break,
+                    inc = accept_ep.endpoint().accept() => match inc {
+                        Some(inc) => inc,
+                        None => break,
+                    }
+                };
+                let conn = incoming.await.unwrap();
+                let stable_id = conn.stable_id();
+                let direct_path_id = selected_direct_path_id(&conn).expect("loopback direct path");
+                let _ = conn_info_tx.send((stable_id, direct_path_id));
+                let srv = Arc::clone(&accept_host);
+                let c = accept_cancel.child_token();
+                tokio::spawn(async move {
+                    let _ = srv
+                        .handle_connection(IrohPeerConnection::new(conn), c)
+                        .await;
+                });
+            }
+        });
+
+        let host_addr = host_ep.endpoint().addr();
+
+        // 1. Direct-only service (`direct_only = true`): records a host send-half pin on happy path.
+        let cli_direct = cli_ep
+            .endpoint()
+            .connect(host_addr.clone(), ALPN_STREAM)
+            .await
+            .unwrap();
+        let (direct_host_conn_id, direct_host_path_id) =
+            tokio::time::timeout(Duration::from_secs(5), conn_info_rx.recv())
+                .await
+                .expect("host accepted direct conn")
+                .expect("conn info present");
+
+        let (mut send1, mut recv1) = cli_direct.open_bi().await.unwrap();
+        let send1_id = u64::from(send1.id());
+        let ack1 = exchange_stream_bind(
+            &mut send1,
+            &mut recv1,
+            &StreamBindPreamble::new("direct-echo").unwrap(),
+        )
+        .await
+        .expect("direct-only happy bind must succeed");
+        assert!(ack1.is_ok());
+        send1.write_all(b"n7-direct-ok").await.unwrap();
+        send1.finish().unwrap();
+        let echo1 = recv1.read_to_end(1024).await.unwrap();
+        assert_eq!(echo1, b"n7-direct-ok");
+
+        let client_peer_id = client_sk.public_key().0;
+        let direct_pins =
+            direct_pin_test_hooks::pins_for_conn(direct_host_conn_id, client_peer_id);
+        assert_eq!(
+            direct_pins.len(),
+            1,
+            "N7: direct_only service must record exactly 1 host send-half pin, got {direct_pins:?}"
+        );
+        assert_eq!(direct_pins[0].conn_stable_id, direct_host_conn_id);
+        assert_eq!(direct_pins[0].remote_peer_id, client_peer_id);
+        assert_eq!(direct_pins[0].stream_id, send1_id);
+        assert_eq!(direct_pins[0].path_id, direct_host_path_id);
+
+        // 2. Direct-only service fail-closed when host send-half pinning fails:
+        //    host MUST reset/stop the stream with DIRECT_CLOSE_CODE_RELAY_FALLBACK without ack.
+        {
+            let _fail_guard = direct_pin_test_hooks::ForcePinFailGuard::for_conn(
+                direct_host_conn_id,
+                client_peer_id,
+            );
+            let (mut send2, mut recv2) = cli_direct.open_bi().await.unwrap();
+            let err = exchange_stream_bind(
+                &mut send2,
+                &mut recv2,
+                &StreamBindPreamble::new("direct-echo").unwrap(),
+            )
+            .await
+            .expect_err("N7: forced direct-pin failure must reset stream fail-closed without ack");
+            assert!(
+                !err.to_string().is_empty(),
+                "expected reset/stream error on forced pin failure"
+            );
+            let stopped_code = tokio::time::timeout(Duration::from_secs(2), send2.stopped())
+                .await
+                .expect("host must stop/reset failed direct-only stream promptly")
+                .expect("stopped query");
+            assert_eq!(
+                stopped_code,
+                Some(iroh::endpoint::VarInt::from_u32(
+                    DIRECT_CLOSE_CODE_RELAY_FALLBACK
+                )),
+                "N7: host must stop client send half with DIRECT_CLOSE_CODE_RELAY_FALLBACK"
+            );
+        }
+        assert_eq!(
+            direct_pin_test_hooks::pins_for_conn(direct_host_conn_id, client_peer_id).len(),
+            1,
+            "N7: failed pin attempt must not record a successful pin"
+        );
+        cli_direct.close(0u32.into(), b"done");
+
+        // 3. Sibling `direct_only = false` service: records 0 host send-half pins and still
+        //    succeeds even when ForcePinFailGuard is armed on its host connection.
+        let cli_relayed = cli_ep
+            .endpoint()
+            .connect(host_addr, ALPN_STREAM)
+            .await
+            .unwrap();
+        let (relayed_host_conn_id, _) =
+            tokio::time::timeout(Duration::from_secs(5), conn_info_rx.recv())
+                .await
+                .expect("host accepted relayed conn")
+                .expect("conn info present");
+
+        let _relayed_guard = direct_pin_test_hooks::ForcePinFailGuard::for_conn(
+            relayed_host_conn_id,
+            client_peer_id,
+        );
+        let (mut send_r, mut recv_r) = cli_relayed.open_bi().await.unwrap();
+        let ack_r = exchange_stream_bind(
+            &mut send_r,
+            &mut recv_r,
+            &StreamBindPreamble::new("relayed-echo").unwrap(),
+        )
+        .await
+        .expect("direct_only=false service must succeed without pinning");
+        assert!(ack_r.is_ok());
+        send_r.write_all(b"n7-relayed-ok").await.unwrap();
+        send_r.finish().unwrap();
+        let echo_r = recv_r.read_to_end(1024).await.unwrap();
+        assert_eq!(echo_r, b"n7-relayed-ok");
+        assert!(
+            direct_pin_test_hooks::pins_for_conn(relayed_host_conn_id, client_peer_id).is_empty(),
+            "N7: direct_only=false service must record 0 host send-half pins"
+        );
+
+        cli_relayed.close(0u32.into(), b"done");
+        host_cancel.cancel();
+        let _ = host_accept_task.await;
+        echo_task.abort();
+        cli_ep.shutdown().await;
+        host_ep.shutdown().await;
     }
 }

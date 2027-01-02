@@ -213,8 +213,8 @@ pub fn backup_and_reset_state_dir(plan: &StateResetPlan) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Inspects local client state, quarantine/equivocation status, CertGrant expiry (<= 14d),
-/// `cert_status.json` health, and stale staged owner recovery keys.
+/// Inspects local client state, quarantine/equivocation status, `cert_status.json` health,
+/// and stale staged owner recovery keys.
 pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>) {
     match ClientStore::open_readonly(state_dir.to_path_buf()) {
         Ok(store) => {
@@ -222,54 +222,12 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
             let mut problem_pens = Vec::new();
             let mut authority_log_failures = Vec::new();
             let mut authority_log_warnings = Vec::new();
-            let mut expiring_warnings = Vec::new();
-            let mut sealed_expiring_failures = Vec::new();
-            let owner_vault = open_owner_vault_readonly(state_dir);
             let now_unix = crate::ops::unix_now_secs();
             for pen in &pens {
                 match &pen.status {
                     PenLifecycleStatus::Active => {
                         match store.load_pen_authority_log_readonly(&pen.group_id) {
-                            Ok(Some(state)) => {
-                                let is_sealed_active_owner = owner_vault
-                                    .inspect_owner_state(pen.group_id)
-                                    .ok()
-                                    .is_some_and(|info| {
-                                        info.custody
-                                            == crate::state::OwnerCustodyKind::PasswordSealed
-                                            && info
-                                                .matches_active_owner(&state.pk_owner())
-                                                .unwrap_or(false)
-                                    });
-                                let safe_slug = crate::cli::sanitize_cli_display(&pen.pen_slug);
-                                for exp in crate::ops::collect_expiring_cert_grants(
-                                    &state,
-                                    pen,
-                                    Some(state_dir),
-                                    now_unix,
-                                ) {
-                                    let host_fp =
-                                        crate::ops::format_device_fingerprint(&exp.host_pubkey);
-                                    let status_desc = if exp.remaining_secs <= 0 {
-                                        "expired".to_owned()
-                                    } else {
-                                        let days = (exp.remaining_secs + 86_399) / 86_400;
-                                        format!("expires in <= {days}d")
-                                    };
-                                    let item = format!(
-                                        "{safe_slug} host {host_fp} ({}) {status_desc}",
-                                        exp.scope_label
-                                    );
-                                    if is_sealed_active_owner
-                                        && exp.remaining_secs
-                                            < crate::ops::EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS
-                                    {
-                                        sealed_expiring_failures.push(item);
-                                    } else {
-                                        expiring_warnings.push(item);
-                                    }
-                                }
-                            }
+                            Ok(Some(_)) => {}
                             Ok(None) => {
                                 if pen.head_seq > 0 {
                                     let log_path = store.authority_log_path(&pen.group_id);
@@ -351,61 +309,6 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                     status: CheckStatus::Pass,
                     detail: format!("{} pen(s) healthy", pens.len()),
                     remediation: None,
-                });
-            }
-
-            if !sealed_expiring_failures.is_empty() {
-                let mut detail = format!(
-                    "CertGrant urgent renewal required (< 7d on password-sealed owner vault; owner unlock required): {}",
-                    sealed_expiring_failures.join("; ")
-                );
-                if !expiring_warnings.is_empty() {
-                    detail.push_str(&format!(
-                        "; additional <= 14d warnings: {}",
-                        expiring_warnings.join("; ")
-                    ));
-                }
-                checks.push(DoctorCheck {
-                    name: "cert_grants".to_string(),
-                    status: CheckStatus::Fail,
-                    detail,
-                    remediation: Some(
-                        "Host CertGrants are not renewed automatically, and this owner vault is password-sealed. Run `hogman pen renew --pen <slug>` interactively to unlock the vault and renew before expiry."
-                            .to_string(),
-                    ),
-                });
-            } else if expiring_warnings.is_empty() {
-                if !has_authority_log_failures {
-                    checks.push(DoctorCheck {
-                        name: "cert_grants".to_string(),
-                        status: CheckStatus::Pass,
-                        detail: "no active host CertGrants expiring within 14 days".to_string(),
-                        remediation: None,
-                    });
-                } else {
-                    checks.push(DoctorCheck {
-                        name: "cert_grants".to_string(),
-                        status: CheckStatus::Warn,
-                        detail: "skipped CertGrant expiry check for pen(s) with unreadable authority logs"
-                            .to_string(),
-                        remediation: Some(
-                            "Resolve the `client_state` authority log failure above first."
-                                .to_string(),
-                        ),
-                    });
-                }
-            } else {
-                checks.push(DoctorCheck {
-                    name: "cert_grants".to_string(),
-                    status: CheckStatus::Warn,
-                    detail: format!(
-                        "CertGrant renewal needed (<= 14d): {}",
-                        expiring_warnings.join("; ")
-                    ),
-                    remediation: Some(
-                        "Host CertGrants are not renewed automatically. Run `hogman pen renew` on the owner device before expiry."
-                            .to_string(),
-                    ),
                 });
             }
 

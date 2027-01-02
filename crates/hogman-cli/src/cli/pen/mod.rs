@@ -257,15 +257,6 @@ async fn run_pen_rename(
         ctx.allow_insecure_http,
     )
     .await?;
-    super::grant::maybe_renew_expiring_cert_grants_opportunistically(
-        ctx.allow_insecure_http,
-        ctx.json,
-        &mut store,
-        &owner,
-        out.group_id,
-        offline,
-    )
-    .await;
 
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&out)?);
@@ -395,15 +386,6 @@ async fn run_pen_restore(
         ctx.allow_insecure_http,
     )
     .await?;
-    super::grant::maybe_renew_expiring_cert_grants_opportunistically(
-        ctx.allow_insecure_http,
-        ctx.json,
-        &mut store,
-        &owner,
-        out.group_id,
-        offline,
-    )
-    .await;
 
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&out)?);
@@ -558,16 +540,18 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
         }
         PenCommand::Recover(args) => {
             let a = *args;
-            let _ = a.revoke_all_others;
             run_recover(
                 ctx,
                 RecoverCliOptions {
                     pen: a.pen,
-                    keep_devices: a.keep_devices,
+                    stolen: a.stolen,
                     revoke: a.revoke,
-                    keep_all_others: a.keep_all_others,
+                    revoke_none: a.revoke_none,
                     dry_run: a.dry_run,
                     yes: a.yes,
+                    registry: a.registry,
+                    handle: a.handle,
+                    device_name: a.device_name,
                     authority_log: a.authority_log,
                     offline: a.offline,
                     lock: a.lock,
@@ -577,11 +561,6 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
             )
             .await
         }
-        PenCommand::Renew {
-            pen,
-            ttl_days,
-            offline,
-        } => super::grant::run_grant_renew(ctx, pen, ttl_days, offline).await,
         PenCommand::Register(args) => run_pen_register(ctx, *args).await,
     }
 }

@@ -30,8 +30,7 @@ use crate::ops::pobox_door::sweep_expired_doors;
 use crate::ops::resolve::PenTarget;
 use crate::ops::sync::{load_or_unwrap_verified_pen_gmk, sync_authority_state_from_registry};
 use crate::ops::{
-    load_device_hybrid_kem, load_master_seed_readonly, load_owner_secret_key,
-    load_verified_pen_gmk, resolve_pen, unix_now_secs,
+    load_device_hybrid_kem, load_master_seed_readonly, resolve_pen, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
@@ -495,57 +494,43 @@ pub struct SendShoutForPenOutcome {
     pub outcome: SendShoutOutcome,
 }
 
-/// Seals and sends a `#pen` shout (`app = "shout"`), enforcing owner custody when `pinned == true`.
+/// Seals and sends a `#pen` shout (`app = "shout"`).
 pub async fn send_shout_for_pen(
     state_dir: &Path,
     pen_slug: &str,
     body_text: String,
-    pinned: bool,
     allow_insecure_http: bool,
-    owner_unlock_cache: &Arc<OwnerUnlockCache>,
     sync_shouts_after: bool,
 ) -> anyhow::Result<SendShoutForPenOutcome> {
     if body_text.trim().is_empty() {
         bail!("Shout text cannot be empty");
     }
     let mut ctx = open_pen_pobox_ctx(state_dir, pen_slug, allow_insecure_http, true)?;
-    let owner = open_owner_vault_with_cache(state_dir, Arc::clone(owner_unlock_cache))?;
-    let sk_sender = if pinned {
-        load_owner_secret_key(&owner, ctx.rec.group_id)
-            .map_err(|_| anyhow::anyhow!("Pinned shouts require the pen owner signing key."))?
-    } else {
-        ctx.sk_device.clone()
-    };
     let (state, _) = sync_authority_state_from_registry(
         &mut ctx.store,
         &ctx.client,
-        &sk_sender,
+        &ctx.sk_device,
         &ctx.rec.group_id,
     )
     .await?;
     check_authority_state_mutable(&ctx.rec.pen_slug, &state).map_err(anyhow::Error::msg)?;
-    let gmk = match load_verified_pen_gmk(&ctx.hot, &state) {
-        Ok(g) => g,
-        Err(_) => {
-            load_or_unwrap_verified_pen_gmk(
-                &mut ctx.store,
-                &ctx.hot,
-                &ctx.client,
-                &ctx.sk_device,
-                &state,
-            )
-            .await?
-        }
-    };
+    let gmk = load_or_unwrap_verified_pen_gmk(
+        &mut ctx.store,
+        &ctx.hot,
+        &ctx.client,
+        &ctx.sk_device,
+        &state,
+    )
+    .await?;
 
     let outcome = send_shout_envelope(
         &ctx.client,
-        &sk_sender,
+        &ctx.sk_device,
         &state,
         &gmk,
         POBOX_APP_SHOUT,
         body_text.into_bytes(),
-        pinned,
+        false,
         ctx.now_unix,
     )
     .await?;

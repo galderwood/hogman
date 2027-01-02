@@ -2,8 +2,8 @@
 //! `#4669`, `#4673`, `#4675`).
 //!
 //! Security contract:
-//! - `server enable`: appends `LogOp::SetDeviceHost { is_host: true }` AND chains a 90-day
-//!   `IssueCertGrant`.
+//! - `server enable`: appends `LogOp::SetDeviceHost { is_host: true }` AND chains a host
+//!   `IssueCertGrant` stamped with [`CERT_GRANT_NO_EXPIRY_UNIX`] (valid until revoked).
 //! - `server disable`: appends `LogOp::SetDeviceHost { is_host: false }`, which atomically
 //!   invalidates ALL `CertGrant`s for that device in Layer-0 state.
 
@@ -11,19 +11,19 @@ use anyhow::bail;
 use serde::Serialize;
 
 use hogman_dag::{
-    Ed25519PublicKey, GrantId, GroupId, IssueCertGrantOp, LogOp, PROTOCOL_VERSION, SetDeviceHostOp,
-    SigAlg, UnsignedLogEntry, format_device_name_for_render, normalize_and_validate_device_name,
-    normalize_member_handle, sanitize_device_name_for_render, sign_acme_root_grant,
+    CERT_GRANT_NO_EXPIRY_UNIX, Ed25519PublicKey, GrantId, GroupId, IssueCertGrantOp, LogOp,
+    PROTOCOL_VERSION, SetDeviceHostOp, SigAlg, UnsignedLogEntry, format_device_name_for_render,
+    normalize_and_validate_device_name, normalize_member_handle, sanitize_device_name_for_render,
+    sign_acme_root_grant,
 };
 
 use crate::registry_client::RegistryClient;
 use crate::state::{ClientStore, HotKeychainStore, OwnerKeyVaultStore};
 
-use super::cert_grants::AUTO_SERVER_CERT_GRANT_TTL_DAYS;
 use super::directory::load_or_hydrate_directory;
 use super::membership::format_device_fingerprint;
 use super::sync::sync_authority_state_from_registry;
-use super::{load_owner_secret_key, resolve_pen, unix_now_secs};
+use super::{load_owner_secret_key, resolve_pen};
 
 pub use hogman_client_core::share_query::format_short_device_fingerprint;
 
@@ -285,7 +285,7 @@ pub async fn prepare_server_target_candidates(
 }
 
 /// Owner-only: enables hosting (`is_host = true`) on `target_pubkey` via `SetDeviceHost` and
-/// appends a 90-day ACME `IssueCertGrant`.
+/// appends a host ACME `IssueCertGrant` lasting until revoked (`CERT_GRANT_NO_EXPIRY_UNIX`).
 pub async fn server_enable(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
@@ -336,11 +336,10 @@ pub async fn server_enable(
         .unwrap_or_else(|| format_short_device_fingerprint(&target_pubkey));
     let short_fingerprint = format_short_device_fingerprint(&target_pubkey);
 
-    let now_unix = unix_now_secs();
     let already_is_host = dev_rec.is_host;
     let has_valid_root_grant = state
         .effective_active_grants()
-        .any(|(_, g)| g.host_pubkey == target_pubkey && g.expires_at_unix > now_unix);
+        .any(|(_, g)| g.host_pubkey == target_pubkey);
     if already_is_host && has_valid_root_grant {
         bail!(
             "device '{device_name}' ({short_fingerprint}) for '{handle}' is already enabled as a server in pen '{}'",
@@ -379,11 +378,9 @@ pub async fn server_enable(
         set_host_entry.body.seq
     };
 
-    // Step 2: Append 90-day Root-Pen ACME IssueCertGrant.
+    // Step 2: Append Root-Pen ACME IssueCertGrant (valid until revoked).
     let grant_id = GrantId::generate()?;
-    let expires_at_unix = now_unix
-        .checked_add(AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400))
-        .ok_or_else(|| anyhow::anyhow!("host certificate grant expiry timestamp overflow"))?;
+    let expires_at_unix = CERT_GRANT_NO_EXPIRY_UNIX;
     let ns1_grant_sig = sign_acme_root_grant(
         &sk_owner,
         &rec.group_id,
@@ -440,6 +437,11 @@ pub async fn server_enable(
         },
         |_, _| Ok(()),
     )?;
+
+    let _ = super::cert_grants::migrate_legacy_finite_cert_grants_best_effort(
+        store, &mut state, &client, &sk_owner,
+    )
+    .await;
 
     Ok(ServerEnableOutcome {
         group_id: rec.group_id,
@@ -609,6 +611,11 @@ pub async fn server_disable(
             Ok(())
         },
     )?;
+
+    let _ = super::cert_grants::migrate_legacy_finite_cert_grants_best_effort(
+        store, &mut state, &client, &sk_owner,
+    )
+    .await;
 
     Ok(ServerDisableOutcome {
         group_id: rec.group_id,

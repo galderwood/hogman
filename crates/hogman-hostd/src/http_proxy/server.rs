@@ -30,7 +30,7 @@ use super::headers::{
 use super::path_ctx::{WebConnectionPathContext, WebStreamPathContext};
 use super::stream::{
     BridgeTaskCounterGuard, CancelOnDrop, CancellableIrohBiStream, CancellableStream,
-    RecvStopHandle,
+    RecvStopHandle, SendAffinityHandle,
 };
 use super::tls::{ShareCertResolver, build_tls_acceptor, build_upstream_tls_connector};
 use crate::acl::{
@@ -676,6 +676,7 @@ impl HttpProxyServer {
             peer_permit,
             path_ctx,
             None,
+            None,
             reset_code_slot,
         )
         .await
@@ -755,6 +756,7 @@ impl HttpProxyServer {
         );
         let reset_code_slot = bi_stream.reset_code_slot();
         let recv_stop = bi_stream.recv_stop_handle();
+        let send_affinity = bi_stream.send_affinity_handle();
 
         self.serve_tls_stream_inner(
             peer_pubkey,
@@ -764,6 +766,7 @@ impl HttpProxyServer {
             peer_permit,
             path_ctx,
             Some(recv_stop),
+            Some(send_affinity),
             reset_code_slot,
         )
         .await
@@ -794,6 +797,7 @@ impl HttpProxyServer {
             peer_permit,
             WebStreamPathContext::Unknown,
             None,
+            None,
             Arc::new(AtomicU32::new(HOSTD_CLOSE_CODE_REVOKED)),
         )
         .await
@@ -814,6 +818,35 @@ impl HttpProxyServer {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.handle_tls_stream_with_path_and_affinity_for_test(
+            peer_pubkey,
+            stream_target_fqdn,
+            stream,
+            stream_cancel,
+            path_ctx,
+            recv_stop,
+            None,
+            reset_code_slot,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn handle_tls_stream_with_path_and_affinity_for_test<S>(
+        self: &Arc<Self>,
+        peer_pubkey: Ed25519PublicKey,
+        stream_target_fqdn: String,
+        stream: S,
+        stream_cancel: CancellationToken,
+        path_ctx: WebStreamPathContext,
+        recv_stop: Option<RecvStopHandle>,
+        send_affinity: Option<SendAffinityHandle>,
+        reset_code_slot: Arc<AtomicU32>,
+    ) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let peer_permit = self.acquire_peer_permit(peer_pubkey)?;
         self.serve_tls_stream_inner(
             peer_pubkey,
@@ -823,6 +856,7 @@ impl HttpProxyServer {
             peer_permit,
             path_ctx,
             recv_stop,
+            send_affinity,
             reset_code_slot,
         )
         .await
@@ -838,6 +872,7 @@ impl HttpProxyServer {
         peer_permit: PeerStreamPermit,
         path_ctx: WebStreamPathContext,
         recv_stop: Option<RecvStopHandle>,
+        send_affinity: Option<SendAffinityHandle>,
         reset_code_slot: Arc<AtomicU32>,
     ) -> Result<()>
     where
@@ -876,6 +911,7 @@ impl HttpProxyServer {
         let bridge_cancel = stream_cancel.clone();
         let bridge_token = session_token.clone();
         let bridge_reset_code = Arc::clone(&reset_code_slot);
+        let bridge_send_affinity = send_affinity.clone();
         let bridge_counter = BridgeTaskCounterGuard::new(Arc::clone(&self.active_bridge_tasks));
         let _bridge_task = tokio::spawn(async move {
             let _counter_guard = bridge_counter;
@@ -888,6 +924,9 @@ impl HttpProxyServer {
                 if let Some(ref tok) = direct_loss_cancel
                     && tok.is_cancelled()
                 {
+                    if let Some(ref aff) = bridge_send_affinity {
+                        aff.block();
+                    }
                     if !bridge_token.is_cancelled() {
                         let _ = bridge_reset_code.compare_exchange(
                             HOSTD_CLOSE_CODE_REVOKED,
@@ -924,6 +963,9 @@ impl HttpProxyServer {
                             None => std::future::pending::<()>().await,
                         }
                     } => {
+                        if let Some(ref aff) = bridge_send_affinity {
+                            aff.block();
+                        }
                         if !bridge_token.is_cancelled() {
                             let _ = bridge_reset_code.compare_exchange(
                                 HOSTD_CLOSE_CODE_REVOKED,
@@ -1008,6 +1050,7 @@ impl HttpProxyServer {
         let bridge_for_svc = Arc::clone(&shared_bridge_done);
         let path_ctx_for_svc = path_ctx;
         let recv_stop_for_svc = recv_stop;
+        let send_affinity_for_svc = send_affinity;
         let bindings_tx_for_svc = Arc::clone(&shared_bindings_tx);
         let reset_code_for_svc = Arc::clone(&reset_code_slot);
 
@@ -1020,6 +1063,7 @@ impl HttpProxyServer {
             let bridge_guard = Arc::clone(&bridge_for_svc);
             let path_ctx = path_ctx_for_svc.clone();
             let recv_stop = recv_stop_for_svc.clone();
+            let send_affinity = send_affinity_for_svc.clone();
             let bindings_tx = Arc::clone(&bindings_tx_for_svc);
             let reset_code_slot = Arc::clone(&reset_code_for_svc);
             async move {
@@ -1034,6 +1078,7 @@ impl HttpProxyServer {
                             bridge_guard,
                             path_ctx,
                             recv_stop,
+                            send_affinity,
                             bindings_tx,
                             reset_code_slot,
                         )
@@ -1108,6 +1153,7 @@ impl HttpProxyServer {
         bridge_done_guard: Arc<CancelOnDrop>,
         path_ctx: WebStreamPathContext,
         recv_stop: Option<RecvStopHandle>,
+        send_affinity: Option<SendAffinityHandle>,
         bindings_tx: Arc<watch::Sender<StreamGuardBindings>>,
         reset_code_slot: Arc<AtomicU32>,
     ) -> Response<HostdBody> {
@@ -1161,7 +1207,39 @@ impl HttpProxyServer {
                 res = path_ctx.acquire_direct_only_guard(self.direct_only_barrier_timeout) => res,
             };
             match guard_res {
-                Ok(guard) => Some(guard),
+                Ok(guard) => {
+                    // Strictly AFTER `acquire_direct_only_guard` succeeds (so a timed-out
+                    // `direct_only` 503 still flushes over relay) and BEFORE upstream dial /
+                    // static folder read / response streaming, pin this QUIC bi-stream's send
+                    // half to `Sticky(direct_path_id)`.
+                    if let Some(ref aff) = send_affinity {
+                        let pin_res = match guard.direct_path_id() {
+                            Some(path_id) => aff.pin_to_path(path_id),
+                            None => Err(hogman_net::NetError::DirectPathRequired),
+                        };
+                        if pin_res.is_err() || guard.is_lost() {
+                            aff.block();
+                            if !req_cancel.is_cancelled() {
+                                let _ = reset_code_slot.compare_exchange(
+                                    HOSTD_CLOSE_CODE_REVOKED,
+                                    HOSTD_CLOSE_CODE_DIRECT_LOST,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                );
+                            }
+                            req_guard.cancel_and_abort();
+                            let is_h2 = req.version() == Version::HTTP_2;
+                            drop(req);
+                            if !is_h2
+                                && let Some(ref stop_handle) = recv_stop
+                            {
+                                stop_handle.stop_recv(WEB_DIRECT_ONLY_STOP_CODE);
+                            }
+                            return direct_only_503_response(is_h2);
+                        }
+                    }
+                    Some(guard)
+                }
                 Err(_) => {
                     let is_h2 = req.version() == Version::HTTP_2;
                     // CRITICAL: Drop `req` unread (request body is never read; bounded by
@@ -1197,6 +1275,9 @@ impl HttpProxyServer {
         if let Some(ref loss_tok) = direct_loss_cancel
             && loss_tok.is_cancelled()
         {
+            if let Some(ref aff) = send_affinity {
+                aff.block();
+            }
             if !req_cancel.is_cancelled() {
                 let _ = reset_code_slot.compare_exchange(
                     HOSTD_CLOSE_CODE_REVOKED,

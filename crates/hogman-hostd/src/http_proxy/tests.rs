@@ -1918,3 +1918,293 @@ fn share_route_key_forwarded_headers_toggle_invalidates_route_cancel() {
         "LAN IP HTTP share must NEVER inject identity headers"
     );
 }
+
+#[tokio::test]
+async fn t51_alpn_web_send_affinity_pins_direct_only_blocks_on_loss_and_skips_503_and_siblings() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use http_body_util::{BodyExt, Empty};
+    use hyper_util::rt::TokioIo;
+    use rustls_pki_types::ServerName;
+    use tokio_util::sync::CancellationToken;
+
+    use super::path_ctx::{WebConnectionPathContext, WebStreamPathContext};
+    use super::stream::{CancellableStream, SendAffinityHandle};
+    use crate::acl::HOSTD_CLOSE_CODE_REVOKED;
+    use crate::config::{ShareConfig, UpstreamTarget};
+
+    hogman_net::ensure_crypto_provider();
+    let (acl, peer_pk) = make_unit_proxy_acl_with_peer();
+    let direct_fqdn = "direct--t51.pens.example";
+    let sibling_fqdn = "sibling--t51.pens.example";
+
+    let resolver = ShareCertResolver::new();
+    let cert_direct = install_unit_share_cert(&resolver, direct_fqdn);
+    let cert_sibling = install_unit_share_cert(&resolver, sibling_fqdn);
+
+    // Streaming upstream for direct_fqdn (sends chunk1 then waits for notify so we can fire Direct -> Relay).
+    let release_direct = Arc::new(tokio::sync::Notify::new());
+    let (direct_up, direct_up_cancel) =
+        spawn_paused_chunked_upstream(Arc::clone(&release_direct)).await;
+    let (sibling_up, _sib_hits, sibling_up_cancel) =
+        spawn_counting_http_upstream("sibling-ok").await;
+
+    let proxy = HttpProxyServer::new_with_direct_timeout_for_test(
+        acl,
+        resolver,
+        HttpProxyConfig::default(),
+        rustls::RootCertStore::empty(),
+        Duration::from_millis(80),
+    )
+    .unwrap();
+    proxy
+        .replace_shares(&[
+            ShareConfig {
+                fqdn: direct_fqdn.to_owned(),
+                target: UpstreamTarget::Http {
+                    url: loopback_http_url(direct_up),
+                },
+                direct_only: true,
+            },
+            ShareConfig {
+                fqdn: sibling_fqdn.to_owned(),
+                target: UpstreamTarget::Http {
+                    url: loopback_http_url(sibling_up),
+                },
+                direct_only: false,
+            },
+        ])
+        .unwrap();
+
+    // Case 1: Relayed `direct_only = true` times out -> MUST NOT pin SendAffinityHandle and
+    //         MUST flush 503 Service Unavailable cleanly over relay!
+    let (relayed_ctx, _relayed_ctrl) = WebConnectionPathContext::new_simulated_with_path_id(
+        false,
+        Some(hogman_net::direct::PathId::from(9u32)),
+    );
+    let pins_relayed = Arc::new(Mutex::new(Vec::new()));
+    let blocks_relayed = Arc::new(AtomicUsize::new(0));
+    let aff_relayed = SendAffinityHandle::new(
+        {
+            let p = Arc::clone(&pins_relayed);
+            move |id| {
+                p.lock().unwrap().push(id);
+                Ok(())
+            }
+        },
+        {
+            let b = Arc::clone(&blocks_relayed);
+            move || {
+                b.fetch_add(1, Ordering::SeqCst);
+            }
+        },
+    );
+    let (cli_503, srv_503) = tokio::io::duplex(64 * 1024);
+    let cancel_503 = CancellationToken::new();
+    let stream_503 = CancellableStream::new(srv_503, cancel_503.clone(), HOSTD_CLOSE_CODE_REVOKED);
+    let slot_503 = stream_503.reset_code_slot();
+    let stop_503 = stream_503.recv_stop_handle();
+    let p_503 = Arc::clone(&proxy);
+    let srv_503_task = tokio::spawn(async move {
+        p_503
+            .handle_tls_stream_with_path_and_affinity_for_test(
+                peer_pk,
+                direct_fqdn.to_owned(),
+                stream_503,
+                cancel_503,
+                WebStreamPathContext::Iroh(relayed_ctx),
+                Some(stop_503),
+                Some(aff_relayed),
+                slot_503,
+            )
+            .await
+    });
+    let tls_503 = unit_client_tls_connector(cert_direct.clone(), &[b"http/1.1"])
+        .connect(ServerName::try_from(direct_fqdn.to_owned()).unwrap(), cli_503)
+        .await
+        .unwrap();
+    let (mut sender_503, conn_503) = hyper::client::conn::http1::handshake(TokioIo::new(tls_503))
+        .await
+        .unwrap();
+    let _c503 = tokio::spawn(async move {
+        let _ = conn_503.await;
+    });
+    let resp_503 = sender_503
+        .send_request(
+            Request::builder()
+                .uri("/")
+                .header(header::HOST, direct_fqdn)
+                .body(Empty::<bytes::Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        pins_relayed.lock().unwrap().is_empty(),
+        "timed-out direct_only 503 MUST NOT pin SendStream so 503 flushes over relay"
+    );
+    assert_eq!(blocks_relayed.load(Ordering::SeqCst), 0);
+    drop(sender_503);
+    let _ = srv_503_task.await;
+
+    // Case 2: Direct `direct_only = true` pins to `PathId(7)` BEFORE streaming response AND calls
+    //         `block()` immediately when `direct_loss_cancel` fires, while sibling `direct_only = false`
+    //         remains unpinned and succeeds!
+    let direct_id = hogman_net::direct::PathId::from(7u32);
+    let (direct_ctx, direct_ctrl) =
+        WebConnectionPathContext::new_simulated_with_path_id(true, Some(direct_id));
+
+    let pins_direct = Arc::new(Mutex::new(Vec::new()));
+    let blocks_direct = Arc::new(AtomicUsize::new(0));
+    let aff_direct = SendAffinityHandle::new(
+        {
+            let p = Arc::clone(&pins_direct);
+            move |id| {
+                p.lock().unwrap().push(id);
+                Ok(())
+            }
+        },
+        {
+            let b = Arc::clone(&blocks_direct);
+            move || {
+                b.fetch_add(1, Ordering::SeqCst);
+            }
+        },
+    );
+    let (cli_d, srv_d) = tokio::io::duplex(64 * 1024);
+    let cancel_d = CancellationToken::new();
+    let stream_d = CancellableStream::new(srv_d, cancel_d.clone(), HOSTD_CLOSE_CODE_REVOKED);
+    let slot_d = stream_d.reset_code_slot();
+    let p_d = Arc::clone(&proxy);
+    let ctx_d = Arc::clone(&direct_ctx);
+    let srv_d_task = tokio::spawn(async move {
+        p_d.handle_tls_stream_with_path_and_affinity_for_test(
+            peer_pk,
+            direct_fqdn.to_owned(),
+            stream_d,
+            cancel_d,
+            WebStreamPathContext::Iroh(ctx_d),
+            None,
+            Some(aff_direct),
+            slot_d,
+        )
+        .await
+    });
+    let tls_d = unit_client_tls_connector(cert_direct, &[b"http/1.1"])
+        .connect(ServerName::try_from(direct_fqdn.to_owned()).unwrap(), cli_d)
+        .await
+        .unwrap();
+    let (mut sender_d, conn_d) = hyper::client::conn::http1::handshake(TokioIo::new(tls_d))
+        .await
+        .unwrap();
+    let _cd = tokio::spawn(async move {
+        let _ = conn_d.await;
+    });
+    let resp_d = sender_d
+        .send_request(
+            Request::builder()
+                .uri("/stream")
+                .header(header::HOST, direct_fqdn)
+                .body(Empty::<bytes::Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_d.status(), StatusCode::OK);
+    let mut body_d = resp_d.into_body();
+    let first_chunk = body_d.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(first_chunk.as_ref(), b"chunk1");
+    assert_eq!(
+        *pins_direct.lock().unwrap(),
+        vec![direct_id],
+        "direct_only = true must pin SendAffinityHandle to direct_path_id before response streams"
+    );
+    assert_eq!(blocks_direct.load(Ordering::SeqCst), 0);
+
+    // Trigger Direct -> Relay mid-stream: `bridge_task` must invoke `aff.block()` immediately!
+    direct_ctrl.set_relayed();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while blocks_direct.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "bridge_task must call SendAffinityHandle::block() immediately when direct_loss_cancel fires"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _ = srv_d_task.await;
+
+    // Sibling `direct_only = false` on the SAME (now relayed) connection remains unpinned and returns 200 OK!
+    let pins_sib = Arc::new(Mutex::new(Vec::new()));
+    let blocks_sib = Arc::new(AtomicUsize::new(0));
+    let aff_sib = SendAffinityHandle::new(
+        {
+            let p = Arc::clone(&pins_sib);
+            move |id| {
+                p.lock().unwrap().push(id);
+                Ok(())
+            }
+        },
+        {
+            let b = Arc::clone(&blocks_sib);
+            move || {
+                b.fetch_add(1, Ordering::SeqCst);
+            }
+        },
+    );
+    let (cli_s, srv_s) = tokio::io::duplex(64 * 1024);
+    let cancel_s = CancellationToken::new();
+    let stream_s = CancellableStream::new(srv_s, cancel_s.clone(), HOSTD_CLOSE_CODE_REVOKED);
+    let slot_s = stream_s.reset_code_slot();
+    let p_s = Arc::clone(&proxy);
+    let srv_s_task = tokio::spawn(async move {
+        p_s.handle_tls_stream_with_path_and_affinity_for_test(
+            peer_pk,
+            sibling_fqdn.to_owned(),
+            stream_s,
+            cancel_s,
+            WebStreamPathContext::Iroh(direct_ctx),
+            None,
+            Some(aff_sib),
+            slot_s,
+        )
+        .await
+    });
+    let tls_s = unit_client_tls_connector(cert_sibling, &[b"http/1.1"])
+        .connect(
+            ServerName::try_from(sibling_fqdn.to_owned()).unwrap(),
+            cli_s,
+        )
+        .await
+        .unwrap();
+    let (mut sender_s, conn_s) = hyper::client::conn::http1::handshake(TokioIo::new(tls_s))
+        .await
+        .unwrap();
+    let _cs = tokio::spawn(async move {
+        let _ = conn_s.await;
+    });
+    let resp_s = sender_s
+        .send_request(
+            Request::builder()
+                .uri("/")
+                .header(header::HOST, sibling_fqdn)
+                .body(Empty::<bytes::Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_s.status(), StatusCode::OK);
+    let sib_body = resp_s.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(sib_body.as_ref(), b"sibling-ok");
+    assert!(
+        pins_sib.lock().unwrap().is_empty(),
+        "direct_only = false sibling share must remain unpinned"
+    );
+    assert_eq!(blocks_sib.load(Ordering::SeqCst), 0);
+    drop(sender_s);
+    let _ = srv_s_task.await;
+    direct_up_cancel.cancel();
+    sibling_up_cancel.cancel();
+}

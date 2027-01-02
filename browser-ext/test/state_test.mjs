@@ -45,7 +45,7 @@ test("shared constants and initial state defaults", () => {
   assert.equal("adminPort" in firefox, false);
 });
 
-test("computeBadge and applyBadge prioritize paused, then errors/conflicts, then active count", () => {
+test("computeBadge and applyBadge prioritize paused and errors/conflicts, with no badge in normal active state", () => {
   assert.deepEqual(
     computeBadge({ paused: true, nativeError: "boom", entries: [{ routeStatus: "active" }] }),
     { text: "OFF", color: BADGE_COLORS.paused },
@@ -61,7 +61,7 @@ test("computeBadge and applyBadge prioritize paused, then errors/conflicts, then
   );
   assert.deepEqual(
     computeBadge({ entries: [{ routeStatus: "active" }, { routeStatus: "disabled" }, { routeStatus: "active" }] }),
-    { text: "2", color: BADGE_COLORS.active },
+    { text: "", color: BADGE_COLORS.active },
   );
 
   const calls = [];
@@ -71,7 +71,7 @@ test("computeBadge and applyBadge prioritize paused, then errors/conflicts, then
   };
   applyBadge(fakeAction, { entries: [{ routeStatus: "active" }] });
   assert.deepEqual(calls, [
-    ["text", { text: "1" }],
+    ["text", { text: "" }],
     ["color", { color: BADGE_COLORS.active }],
   ]);
 });

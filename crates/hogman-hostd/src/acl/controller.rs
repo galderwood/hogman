@@ -450,18 +450,18 @@ impl AclController {
         self.state_rev_tx.subscribe()
     }
 
-    /// Finds the active, non-expired, locally proof-verified Layer-0 [`CertGrant`]
-    /// authorizing this host (`self.host_pubkey`) at `now_unix`.
+    /// Finds the active, non-revoked, locally proof-verified Layer-0 [`CertGrant`]
+    /// authorizing this host (`self.host_pubkey`) (D-135 Design A: grants last until revoked).
     ///
     /// Performs a zero-network preflight against `AuthorityState` (verifying
     /// `state.acme_grant_proof_bundle(&grant.grant_id).is_ok()`), returning the valid grant
-    /// with the largest `expires_at_unix`.
-    pub async fn find_active_cert_grant(&self, now_unix: i64) -> Option<CertGrant> {
+    /// with the deterministic largest `(expires_at_unix, grant_id)`.
+    pub async fn find_active_cert_grant(&self) -> Option<CertGrant> {
         if self.is_self_revoked() || self.is_unverified_fail_closed() || self.is_stopped() {
             return None;
         }
         let runtime = self.state.read().await;
-        find_active_cert_grant_in_state(&runtime.state, &self.host_pubkey, now_unix)
+        find_active_cert_grant_in_state(&runtime.state, &self.host_pubkey)
     }
 
     /// Returns the most recently signed [`RevocationAck`], if any.
@@ -653,13 +653,15 @@ impl AclController {
     }
 }
 
-/// Pure Layer-0 preflight helper returning the active, non-expired, proof-verified
-/// [`CertGrant`] authorizing `host_pubkey` at `now_unix` (with the largest
-/// `expires_at_unix`).
+/// Pure Layer-0 preflight helper returning the active, non-revoked, proof-verified
+/// [`CertGrant`] authorizing `host_pubkey` (deterministic largest `(expires_at_unix, grant_id)`).
+///
+/// Under D-135 Design A, wall-clock grant expiry is not enforced; host cert authority remains
+/// active until revoked via `RevokeGrant`, `SetDeviceHost(false)`, `RevokeDevice`, `RotateOwner`,
+/// or paused by `DeletePen` / equivocation freeze.
 pub fn find_active_cert_grant_in_state(
     state: &AuthorityState,
     host_pubkey: &Ed25519PublicKey,
-    now_unix: i64,
 ) -> Option<CertGrant> {
     if state.is_frozen() || state.is_pending_delete() || !state.is_host_active(host_pubkey) {
         return None;
@@ -670,7 +672,6 @@ pub fn find_active_cert_grant_in_state(
         .values()
         .filter(|grant| {
             grant.host_pubkey == *host_pubkey
-                && grant.expires_at_unix > now_unix
                 && state.acme_grant_proof_bundle(&grant.grant_id).is_ok()
         })
         .max_by_key(|grant| (grant.expires_at_unix, grant.grant_id))

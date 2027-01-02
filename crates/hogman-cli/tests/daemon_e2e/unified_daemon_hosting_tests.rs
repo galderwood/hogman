@@ -455,7 +455,7 @@ async fn e2e_multi_pen_embedded_hosting_remote_peer_and_g1_self_dial() {
     let registry = MockRegistry::start_with_relays(Vec::new()).await;
     let reg_url = registry.url_str();
 
-    // Init two pens on the SAME device (both default hosting enabled with 90-day RootPen CertGrant).
+    // Init two pens on the SAME device (both default hosting enabled with RootPen CertGrant).
     let (gid_a, init_a) = init_pen(&host_dir, "penalpha", "alice", "hostbox", Some(&reg_url)).await;
     let (gid_b, _init_b) = init_pen(&host_dir, "penbeta", "alice", "hostbox", Some(&reg_url)).await;
     assert!(
@@ -671,7 +671,7 @@ async fn e2e_opt_in_gate_debounced_shares_watcher_and_g2_demotion_isolation() {
     // Owner creates pen (also hosts `ownershare` so host_dir can verify outbound proxy stays alive).
     let (gid, _) = init_pen(&owner_dir, "optpen", "owner", "owner-box", Some(&reg_url)).await;
 
-    // Enroll host_dir with is_host=true + 90-day CertGrant, and sync (ZERO shares.json yet!).
+    // Enroll host_dir with is_host=true + CertGrant, and sync (ZERO shares.json yet!).
     let (_host_pk, _) = common::enroll_direct_for_e2e(
         &owner_dir,
         &host_dir,

@@ -137,7 +137,7 @@ async fn doctor_rejects_plaintext_http_relay_by_default() {
 }
 
 #[tokio::test]
-async fn doctor_warns_when_active_host_cert_grant_expires_within_14_days() {
+async fn doctor_emits_zero_cert_grant_expiry_warnings_for_legacy_near_or_past_expiry_grants() {
     use crate::state::PenClientRecord;
     use hogman_dag::{
         AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
@@ -226,10 +226,12 @@ async fn doctor_warns_when_active_host_cert_grant_expires_within_14_days() {
     .unwrap();
     let mut state = AuthorityState::from_genesis(genesis).unwrap();
 
-    // Issue a RootPen CertGrant expiring in 10 days (<= 14d threshold!).
+    // Issue a legacy RootPen CertGrant with a past-expiry positive timestamp (`now - 86_400`).
+    // Under D-135 Design A, CertGrants last until revoked and `hogman doctor` emits zero
+    // `cert_grants` expiry checks or renewal warnings.
     let now = crate::ops::unix_now_secs();
     let gid1 = GrantId::generate().unwrap();
-    let exp1 = now + 10 * 86_400;
+    let exp1 = (now - 86_400).max(1);
     let g1_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
@@ -299,58 +301,23 @@ async fn doctor_warns_when_active_host_cert_grant_expires_within_14_days() {
         )),
         ..Default::default()
     };
-    let warn_report = run_doctor(&cfg).await;
-    let warn_check = warn_report
+    let report = run_doctor(&cfg).await;
+    assert!(
+        !report.checks.iter().any(|c| c.name == "cert_grants"),
+        "doctor must not emit removed cert_grants expiry check: {:?}",
+        report.checks
+    );
+    let plain = report.render_plain();
+    assert!(
+        !plain.contains("hogman pen renew") && !plain.contains("expires in"),
+        "doctor output must omit grant expiry/renewal warnings:\n{plain}"
+    );
+    let client_state = report
         .checks
         .iter()
-        .find(|c| c.name == "cert_grants")
-        .expect("cert_grants check present");
-    assert_eq!(warn_check.status, CheckStatus::Warn);
-    assert!(warn_check.detail.contains("docpen"));
-
-    // Issue a fresh overlapping 90-day grant -> doctor check transitions to Pass!
-    let gid2 = GrantId::generate().unwrap();
-    let exp2 = now + 90 * 86_400;
-    let g2_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: 3,
-        prev_hash: state.head_hash(),
-        owner_epoch: 1,
-        recovery_epoch: 1,
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: None,
-        op: LogOp::IssueCertGrant(IssueCertGrantOp {
-            grant_id: gid2,
-            host_pubkey: host_sk.public_key(),
-            expires_at_unix: exp2,
-            ns1_grant_sig: sign_acme_root_grant(
-                &sk_owner,
-                &group_id,
-                1,
-                &gid2,
-                &host_sk.public_key(),
-                exp2,
-            ),
-        }),
-    }
-    .sign(&sk_owner)
-    .unwrap();
-    state.apply_entry(g2_entry, None).unwrap();
-    let mut rec2 = store.get_pen(&group_id).unwrap().clone();
-    rec2.record_verified_authority_head(&state);
-    store.upsert_pen(rec2).unwrap();
-    store.save_pen_authority_log(&state).unwrap();
-
-    let ok_report = run_doctor(&cfg).await;
-    let ok_check = ok_report
-        .checks
-        .iter()
-        .find(|c| c.name == "cert_grants")
-        .expect("cert_grants check present");
-    assert_eq!(ok_check.status, CheckStatus::Pass);
+        .find(|c| c.name == "client_state")
+        .expect("client_state check present");
+    assert_eq!(client_state.status, CheckStatus::Pass);
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }
@@ -657,23 +624,23 @@ async fn doctor_auto_discovers_unique_active_pen_relays_when_cli_relays_empty() 
 
 #[tokio::test]
 async fn b3_doctor_skips_https_proxy_without_connecting_or_leaking_credentials() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncReadExt;
 
+    // A non-TLS TCP listener masquerading behind an `https://` proxy URL: TLS-to-proxy
+    // must fail the outer TLS handshake before sending any HTTP CONNECT or
+    // Proxy-Authorization bytes, and must never leak credentials in doctor output.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
     let received_bytes = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
 
-    let hits_bg = Arc::clone(&hits);
     let rx_bg = Arc::clone(&received_bytes);
     let srv_task = tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
-            hits_bg.fetch_add(1, Ordering::SeqCst);
             let mut buf = [0u8; 1024];
             if let Ok(n) = sock.read(&mut buf).await {
                 rx_bg.lock().await.extend_from_slice(&buf[..n]);
             }
+            drop(sock);
         }
     });
 
@@ -694,16 +661,15 @@ async fn b3_doctor_skips_https_proxy_without_connecting_or_leaking_credentials()
     })
     .await;
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(
-        hits.load(Ordering::SeqCst),
-        0,
-        "doctor MUST NEVER open a TCP connection to an https:// proxy during relay preflight"
-    );
     let rx = received_bytes.lock().await;
+    let rx_lossy = String::from_utf8_lossy(&rx);
     assert!(
-        rx.is_empty(),
-        "no bytes (and zero Proxy-Authorization headers) may be sent to the https:// proxy"
+        !rx_lossy.contains("CONNECT ") && !rx_lossy.contains("Proxy-Authorization"),
+        "outer TLS handshake must fail before sending any plaintext CONNECT or Proxy-Authorization"
+    );
+    assert!(
+        !rx_lossy.contains(secret_user) && !rx_lossy.contains(secret_pass),
+        "raw credentials must never be transmitted in plaintext"
     );
 
     let relay_check = report
@@ -711,19 +677,7 @@ async fn b3_doctor_skips_https_proxy_without_connecting_or_leaking_credentials()
         .iter()
         .find(|c| c.name.starts_with("relay_preflight"))
         .expect("expected relay_preflight check");
-    assert_eq!(relay_check.status, CheckStatus::Warn);
-    assert!(
-        relay_check.detail.contains("skipping relay preflight"),
-        "unexpected detail: {}",
-        relay_check.detail
-    );
-    assert!(
-        relay_check
-            .detail
-            .contains(&format!("https://***@{proxy_addr}")),
-        "expected redacted proxy in detail: {}",
-        relay_check.detail
-    );
+    assert_eq!(relay_check.status, CheckStatus::Fail);
 
     let plain = report.render_plain();
     let json = serde_json::to_string_pretty(&report).unwrap();
@@ -735,6 +689,170 @@ async fn b3_doctor_skips_https_proxy_without_connecting_or_leaking_credentials()
     );
 
     srv_task.abort();
+}
+
+#[tokio::test]
+async fn t50_doctor_https_tls_to_proxy_preflight_passes_and_redacts_credentials() {
+    use bytes::Bytes;
+    use http::{Request, Response, StatusCode};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1 as server_http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use rustls_pki_types::CertificateDer;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    hogman_net::ensure_crypto_provider();
+
+    // 1. Mock HTTPS relay serving `/ping` -> 200 OK.
+    let relay_cert =
+        rcgen::generate_simple_self_signed(vec!["relay.hogman.example".to_string()]).unwrap();
+    let relay_cert_der = CertificateDer::from(relay_cert.cert.der().to_vec());
+    let relay_key_der =
+        rustls_pki_types::PrivateKeyDer::try_from(relay_cert.signing_key.serialize_der()).unwrap();
+    let relay_tls = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![relay_cert_der.clone()], relay_key_der)
+        .unwrap(),
+    );
+    let relay_acceptor = tokio_rustls::TlsAcceptor::from(relay_tls);
+    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let relay_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = relay_listener.accept().await {
+            let acceptor = relay_acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(tls) = acceptor.accept(stream).await {
+                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = server_http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                }
+            });
+        }
+    });
+
+    // 2. Mock HTTPS TLS-to-proxy CONNECT server on `127.0.0.1:0`.
+    let proxy_cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let proxy_cert_der = CertificateDer::from(proxy_cert.cert.der().to_vec());
+    let proxy_key_der =
+        rustls_pki_types::PrivateKeyDer::try_from(proxy_cert.signing_key.serialize_der()).unwrap();
+    let proxy_tls = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![proxy_cert_der.clone()], proxy_key_der)
+        .unwrap(),
+    );
+    let proxy_acceptor = tokio_rustls::TlsAcceptor::from(proxy_tls);
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = proxy_listener.accept().await {
+            let acceptor = proxy_acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let Ok(n) = tls.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let Ok(mut upstream) = tokio::net::TcpStream::connect(relay_addr).await else {
+                    return;
+                };
+                let _ = tls
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+                let _ = tokio::io::copy_bidirectional(&mut tls, &mut upstream).await;
+            });
+        }
+    });
+
+    let secret_user = "docproxyuser";
+    let secret_pass = "docproxypass_t50";
+    let https_proxy =
+        Url::parse(&format!("https://{secret_user}:{secret_pass}@{proxy_addr}")).unwrap();
+    let remote_relay = Url::parse("https://relay.hogman.example:443").unwrap();
+
+    let report = run_doctor(&DoctorConfig {
+        relay_urls: vec![remote_relay],
+        proxy_url: Some(https_proxy),
+        ca_mode: hogman_net::endpoint::CaRootMode::CustomRootsOnly(vec![
+            proxy_cert_der,
+            relay_cert_der,
+        ]),
+        preflight_timeout: Duration::from_secs(5),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+
+    let proxy_check = report
+        .checks
+        .iter()
+        .find(|c| c.name == "proxy")
+        .expect("expected proxy check");
+    assert_eq!(proxy_check.status, CheckStatus::Pass);
+    assert!(
+        proxy_check
+            .detail
+            .contains(&format!("https://***@{proxy_addr}")),
+        "unexpected proxy detail: {}",
+        proxy_check.detail
+    );
+
+    let relay_check = report
+        .checks
+        .iter()
+        .find(|c| c.name.starts_with("relay_preflight"))
+        .expect("expected relay_preflight check");
+    assert_eq!(
+        relay_check.status,
+        CheckStatus::Pass,
+        "expected Pass via TLS-to-proxy, got: {relay_check:?}"
+    );
+    assert!(
+        relay_check.detail.contains("via_proxy=true"),
+        "expected via_proxy=true in detail: {}",
+        relay_check.detail
+    );
+
+    let plain = report.render_plain();
+    let json = serde_json::to_string_pretty(&report).unwrap();
+    assert!(!plain.contains(secret_user) && !plain.contains(secret_pass));
+    assert!(!json.contains(secret_user) && !json.contains(secret_pass));
+
+    proxy_task.abort();
+    relay_task.abort();
 }
 
 #[test]
@@ -1071,12 +1189,11 @@ async fn doctor_fails_when_pen_authority_log_is_corrupt() {
         "expected exact pen + log path in failure detail, got: {}",
         check.detail
     );
-    let grant_check = report
-        .checks
-        .iter()
-        .find(|c| c.name == "cert_grants")
-        .expect("cert_grants check present");
-    assert_eq!(grant_check.status, CheckStatus::Warn);
+    assert!(
+        !report.checks.iter().any(|c| c.name == "cert_grants"),
+        "doctor must not emit removed cert_grants check: {:?}",
+        report.checks
+    );
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }
@@ -1580,7 +1697,7 @@ async fn i156_doctor_daemon_socket_check_warns_on_windows_and_verifies_unix_sock
 }
 
 #[tokio::test]
-async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_keeping_7_to_14d_and_unsealed_warn() {
+async fn doctor_emits_zero_cert_grant_expiry_checks_on_sealed_and_unsealed_pens_and_reports_hot_key_backend() {
         use crate::state::{
             OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord, hot_key_backend_name,
             open_owner_vault, seal_active_hgo1_bundle,
@@ -1782,66 +1899,33 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
             (report, grant_id)
         }
 
-        // 1. Unsealed owner pen < 7d stays Warn and recommends manual `hogman pen renew` without
-        //    advertising removed daemon auto-renewal (`I-179`).
+        // D-135 Design A: neither unsealed nor sealed pens emit grant-expiry warnings/failures,
+        // even for legacy near-expiry (3d) or past-expiry (-1d) positive timestamps.
         let (unsealed_3d, _) = run_case(false, 3).await;
-        let c1 = unsealed_3d
-            .checks
-            .iter()
-            .find(|c| c.name == "cert_grants")
-            .unwrap();
-        assert_eq!(c1.status, CheckStatus::Warn);
-        let c1_rem = c1.remediation.as_deref().unwrap_or("");
-        assert!(c1_rem.contains("hogman pen renew"), "c1_rem={c1_rem}");
         assert!(
-            !c1_rem.to_ascii_lowercase().contains("auto-renew"),
-            "doctor Warn must not advertise removed auto-renewal: {c1_rem}"
+            !unsealed_3d.checks.iter().any(|c| c.name == "cert_grants"),
+            "unsealed pen must not emit cert_grants check"
         );
+        assert!(unsealed_3d.is_healthy());
 
-        // 2. Sealed active-owner pen 7d..=14d stays Warn.
-        let (sealed_10d, _) = run_case(true, 10).await;
-        let c2 = sealed_10d
-            .checks
-            .iter()
-            .find(|c| c.name == "cert_grants")
-            .unwrap();
-        assert_eq!(c2.status, CheckStatus::Warn);
-
-        // 3. Sealed active-owner pen < 7d escalates to Fail with actionable `hogman pen renew`
-        //    remediation and zero leaked grant_id.
         let (sealed_3d, grant_id_3d) = run_case(true, 3).await;
-        let c3 = sealed_3d
-            .checks
-            .iter()
-            .find(|c| c.name == "cert_grants")
-            .unwrap();
-        assert_eq!(c3.status, CheckStatus::Fail);
-        assert!(c3.detail.contains("sealpen"));
-        assert!(!c3.detail.contains(&grant_id_3d.to_hex()));
         assert!(
-            !c3.detail.to_ascii_lowercase().contains("unattended"),
-            "doctor Fail detail must not imply unattended renewal exists: {}",
-            c3.detail
+            !sealed_3d.checks.iter().any(|c| c.name == "cert_grants"),
+            "sealed pen must not emit cert_grants check"
         );
-        let c3_rem = c3.remediation.as_deref().unwrap_or("");
-        assert!(c3_rem.contains("hogman pen renew"), "c3_rem={c3_rem}");
+        assert!(sealed_3d.is_healthy());
+        let plain_3d = sealed_3d.render_plain();
+        assert!(!plain_3d.contains(&grant_id_3d.to_hex()));
+        assert!(!plain_3d.contains("hogman pen renew"));
+
+        let (sealed_past, _) = run_case(true, -1).await;
         assert!(
-            !c3_rem.to_ascii_lowercase().contains("auto-renew")
-                && !c3_rem.to_ascii_lowercase().contains("unattended"),
-            "doctor Fail remediation must not advertise removed auto-renewal: {c3_rem}"
+            !sealed_past.checks.iter().any(|c| c.name == "cert_grants"),
+            "sealed pen with legacy past-expiry grant must not emit cert_grants check"
         );
+        assert!(sealed_past.is_healthy());
 
-        // 4. Sealed active-owner pen already expired (-1d) also fails.
-        let (sealed_expired, _) = run_case(true, -1).await;
-        let c4 = sealed_expired
-            .checks
-            .iter()
-            .find(|c| c.name == "cert_grants")
-            .unwrap();
-        assert_eq!(c4.status, CheckStatus::Fail);
-        assert!(c4.detail.contains("expired"));
-
-        // 5. hot_key_backend check passes and reports the active platform backend.
+        // hot_key_backend check still passes and reports the active platform backend.
         let backend_check = sealed_3d
             .checks
             .iter()
@@ -2097,9 +2181,9 @@ async fn v0215_doctor_surfaces_pre_phase_b_hint_exhausted_warn_share_conflict_an
     let gmk = Gmk::generate().unwrap();
     let now = crate::ops::unix_now_secs();
 
-    // 1. Pre-Phase-B pen with expiring (3-day) CertGrant on IDLE host (0 HTTPS shares):
-    //    - `cert_grants` MUST be Pass (idle host!)
-    //    - `layer1_identity` MUST be non-failing Pass with `hogman pen upgrade-format` hint!
+    // 1. Pre-Phase-B pen with legacy 3-day CertGrant on host:
+    //    - no `cert_grants` check is emitted
+    //    - `member_identity` MUST be non-failing Pass!
     let mut dir_a = DirectorySnapshot {
         pen_name: "Legacy Pen".to_owned(),
         pen_slug: "legacypen".to_owned(),
@@ -2217,14 +2301,9 @@ async fn v0215_doctor_surfaces_pre_phase_b_hint_exhausted_warn_share_conflict_an
         ..Default::default()
     })
     .await;
-    assert_eq!(
-        rep1.checks
-            .iter()
-            .find(|c| c.name == "cert_grants")
-            .unwrap()
-            .status,
-        CheckStatus::Pass,
-        "idle host with 0 HTTPS shares must NOT warn or fail in doctor"
+    assert!(
+        !rep1.checks.iter().any(|c| c.name == "cert_grants"),
+        "doctor must not emit removed cert_grants expiry check"
     );
     let id_check1 = rep1
         .checks

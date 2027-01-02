@@ -450,10 +450,14 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
     let root_fqdn = "app--mypen.pens.example";
     let short_fqdn = "dash--mypen.pens.example";
 
-    // Issue a short-TTL grant (2s) so the worker automatically wakes on grant expiry after mock clock advances.
+    // Issue a legacy finite-timestamp grant (`now_val + 2 > 0`) to verify BOTH D-135 guarantees:
+    // (1) advancing wall-clock past `root_exp` keeps active certs loaded and serving, AND
+    // (2) explicit `RevokeGrant` immediately unloads certs from ShareCertResolver + disk without
+    //     touching CA account keys or writing `retry.json` backoff.
     let now_val = now_unix.load(Ordering::SeqCst);
     let root_exp = now_val + 2;
-    fx.issue_grant_with_id(fx.initial_device_pk, GrantId([0xD1; 16]), root_exp);
+    let grant_id = GrantId([0xD1; 16]);
+    fx.issue_grant_with_id(fx.initial_device_pk, grant_id, root_exp);
 
     let stack = start_acme_stack("a2-unload-cert", &fx, Arc::clone(&now_unix)).await;
     let storage_dir = stack.pki.temp_dir.join("acme-storage");
@@ -499,9 +503,24 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
         "CA account key file must exist after issuance"
     );
 
-    // Phase 1: Advance mock clock past root_exp -> scheduled grant-expiry sweep unloads
-    // BOTH certs from ShareCertResolver AND disk storage without touching account keys!
+    // Phase 1 (D-135 Design A): Advance mock clock past legacy `root_exp` and trigger a
+    // non-revoking state revision (AddDevice) so the ACME worker sweeps immediately.
+    // BOTH certs MUST stay loaded in ShareCertResolver and on disk because the grant is NOT revoked!
     now_unix.store(root_exp + 10, Ordering::SeqCst);
+    let peer = fx.add_device(false);
+    acl.apply_log_entry(peer.entry, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        cert_resolver.has_cert(root_fqdn) && cert_resolver.has_cert(short_fqdn),
+        "D-135: legacy past-expiry (> 0) grant MUST keep live TLS certs loaded while active & non-revoked"
+    );
+    assert!(storage.load_cert(root_fqdn).unwrap().is_some());
+    assert!(storage.load_cert(short_fqdn).unwrap().is_some());
+
+    // Phase 2: Explicit RevokeGrant immediately wakes the ACME worker and unloads BOTH certs
+    // from ShareCertResolver AND disk storage without touching CA account keys or writing retry.json!
+    let revoke = fx.revoke_grant(grant_id);
+    acl.apply_log_entry(revoke, None).await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(6), async {
         while !cert_resolver.is_empty()
@@ -512,18 +531,18 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
         }
     })
     .await
-    .expect("expired CertGrant MUST unload certs from ShareCertResolver and disk on sweep");
+    .expect("RevokeGrant MUST immediately unload certs from ShareCertResolver and disk on sweep");
 
     assert!(cert_resolver.is_empty());
     assert!(storage.load_cert(root_fqdn).unwrap().is_none());
     assert!(storage.load_cert(short_fqdn).unwrap().is_none());
     assert!(
         storage_dir.join("account-le.json").exists(),
-        "grant expiry cleanup MUST preserve CA account keys"
+        "grant revocation cleanup MUST preserve CA account keys"
     );
     assert!(
         !storage_dir.join("retry.json").exists(),
-        "grant expiry unload MUST NOT write spurious retry.json backoff"
+        "grant revocation unload MUST NOT write spurious retry.json backoff"
     );
 
     cancel.cancel();

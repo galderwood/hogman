@@ -176,42 +176,16 @@ pub(super) fn render_right_pane(
     let inner = Block::default().borders(Borders::ALL).padding(padding).inner(area);
     let wrap_w = usize::from(inner.width).max(1);
 
-    let (pinned_wrapped, lines, osc8_candidates): (
-        Vec<Line<'static>>,
-        Vec<AnnotatedLine>,
-        Vec<PendingOsc8Candidate>,
-    ) = match state.right_tab {
-        RightTab::Details => {
-            let (dlines, cands) = build_details_lines(state, theme, inner.width);
-            (Vec::new(), dlines, cands)
-        }
-        RightTab::Messages => {
-            let (pinned_lines, stream_lines) = build_messages_lines(state, theme, inner.width);
-            let (wrapped_pin, _) = wrap_annotated_lines_with_offsets(pinned_lines, wrap_w);
-            if !wrapped_pin.is_empty()
-                && usize::from(inner.height) >= wrapped_pin.len().saturating_add(3)
-            {
-                (wrapped_pin, stream_lines, Vec::new())
-            } else {
-                let mut combined: Vec<AnnotatedLine> =
-                    wrapped_pin.into_iter().map(|l| (l, 0)).collect();
-                combined.extend(stream_lines);
-                (Vec::new(), combined, Vec::new())
-            }
-        }
-        RightTab::Activity => (Vec::new(), build_activity_lines(state, theme), Vec::new()),
-    };
+    let (lines, osc8_candidates): (Vec<AnnotatedLine>, Vec<PendingOsc8Candidate>) =
+        match state.right_tab {
+            RightTab::Details => build_details_lines(state, theme, inner.width),
+            RightTab::Messages => (build_messages_lines(state, theme), Vec::new()),
+            RightTab::Activity => (build_activity_lines(state, theme), Vec::new()),
+        };
 
     let (wrapped_lines, line_starts) = wrap_annotated_lines_with_offsets(lines, wrap_w);
-    let pinned_h = u16::try_from(pinned_wrapped.len()).unwrap_or(0);
-    let stream_area = Rect::new(
-        inner.x,
-        inner.y.saturating_add(pinned_h),
-        inner.width,
-        inner.height.saturating_sub(pinned_h),
-    );
     let total_rows = wrapped_lines.len();
-    let visible_rows = usize::from(stream_area.height);
+    let visible_rows = usize::from(inner.height);
     let max_scroll = total_rows.saturating_sub(visible_rows);
     out.right_max_scroll = max_scroll;
 
@@ -269,19 +243,10 @@ pub(super) fn render_right_pane(
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    if !pinned_wrapped.is_empty() {
-        frame.render_widget(
-            Paragraph::new(pinned_wrapped).style(theme.base()),
-            Rect::new(inner.x, inner.y, inner.width, pinned_h),
-        );
-    }
-    if stream_area.width == 0 || stream_area.height == 0 {
-        return;
-    }
 
     for cand in osc8_candidates {
         let end_x = usize::from(cand.x_offset).saturating_add(cand.url.len());
-        if end_x <= usize::from(stream_area.width) && cand.line_index < line_starts.len() {
+        if end_x <= usize::from(inner.width) && cand.line_index < line_starts.len() {
             let visual_row = line_starts[cand.line_index];
             let next_row = line_starts.get(cand.line_index + 1).copied().unwrap_or(total_rows);
             if next_row == visual_row.saturating_add(1)
@@ -289,8 +254,8 @@ pub(super) fn render_right_pane(
                 && visual_row < top_row.saturating_add(visible_rows)
             {
                 out.links.push(Osc8Link {
-                    x: stream_area.x.saturating_add(cand.x_offset),
-                    y: stream_area.y.saturating_add((visual_row - top_row) as u16),
+                    x: inner.x.saturating_add(cand.x_offset),
+                    y: inner.y.saturating_add((visual_row - top_row) as u16),
                     label: cand.url.clone(),
                     url: cand.url,
                     style: cand.style,
@@ -302,7 +267,7 @@ pub(super) fn render_right_pane(
     let scroll_y = u16::try_from(top_row).unwrap_or(u16::MAX);
     frame.render_widget(
         Paragraph::new(wrapped_lines).style(theme.base()).scroll((scroll_y, 0)),
-        stream_area,
+        inner,
     );
 }
 
@@ -540,17 +505,6 @@ fn append_pen_overview_lines(
             2,
         );
     }
-    if !pen.expiring_cert_grants.is_empty() {
-        b.section(format!("Expiring Host CertGrants ({}):", pen.expiring_cert_grants.len()), theme.warn());
-        for g in &pen.expiring_cert_grants {
-            let days = (g.remaining_secs.max(0) + 43_199) / 86_400;
-            b.styled(
-                format!("  host {} ({}) — ~{days}d left", abbreviate_hex(&g.host_pubkey_hex, 8, 4), sanitize_single_line(&g.scope)),
-                theme.warn_text(),
-                2,
-            );
-        }
-    }
     if !pen.staged_recovery_keys.is_empty() {
         b.section("Staged Recovery Keys:", theme.warn());
         for note in &pen.staged_recovery_keys {
@@ -666,15 +620,17 @@ fn append_device_inspector_lines(
     b.kv("Role:", role, if dev.is_host { theme.bright() } else { theme.base() });
     b.kv("Key ID:", sanitize_single_line(&dev.fingerprint), theme.bright());
     b.kv("Ed25519 Pub:", abbreviate_hex(&dev.device_pubkey_hex, 8, 8), theme.dim());
-    let grant_str = match dev.active_cert_grant_expires_at_unix {
-        Some(exp) => format_remaining_ttl(exp, crate::ops::unix_now_secs()),
-        None if dev.is_host => "none / expired".to_owned(),
-        None => "none (personal device)".to_owned(),
+    let grant_str = if dev.has_active_cert_grant {
+        "active"
+    } else if dev.is_host {
+        "none"
+    } else {
+        "none (personal device)"
     };
     b.kv(
         "Cert Grant:",
         grant_str,
-        if dev.active_cert_grant_expires_at_unix.is_some() { theme.ok() } else { theme.dim() },
+        if dev.has_active_cert_grant { theme.ok() } else { theme.dim() },
     );
     b.kv("Shares:", format!("{} active share(s)", dev.share_count), theme.base());
 
@@ -1101,12 +1057,7 @@ enum StreamItem<'a> {
     SentDm(&'a SentEnvelopeMeta),
 }
 
-fn build_messages_lines(
-    state: &TuiState,
-    theme: &Theme,
-    inner_width: u16,
-) -> (Vec<AnnotatedLine>, Vec<AnnotatedLine>) {
-    let mut pinned_header: Vec<AnnotatedLine> = Vec::new();
+fn build_messages_lines(state: &TuiState, theme: &Theme) -> Vec<AnnotatedLine> {
     let mut lines: Vec<AnnotatedLine> = Vec::new();
     let Some(pen) = state.active_pen_view() else {
         lines.push((
@@ -1120,35 +1071,8 @@ fn build_messages_lines(
             )),
             0,
         ));
-        return (pinned_header, lines);
+        return lines;
     };
-
-    if let Some(pinned) = pen
-        .pobox_envelopes
-        .iter()
-        .rev()
-        .find(|e| e.pinned && e.lane == EnvelopeLane::Shout && e.app == POBOX_APP_SHOUT)
-    {
-        let seq_tag = pinned
-            .shout_seq
-            .map_or_else(|| "PIN".to_owned(), |s| format!("PIN #{s}"));
-        let sender = sanitize_single_line(&pinned.sender_handle);
-        let body = sanitize_single_line(pinned.body_text.as_deref().unwrap_or(""));
-        let pin_indent = display_width(&format!("[{seq_tag}] @{sender}: ")).min(18);
-        pinned_header.push((
-            Line::from(vec![
-                Span::styled(format!("[{seq_tag}] "), theme.banner()),
-                Span::styled(format!("@{sender}: "), theme.banner()),
-                Span::styled(body, theme.banner()),
-            ])
-            .style(theme.banner()),
-            pin_indent,
-        ));
-        pinned_header.push((
-            Line::from(Span::styled("─".repeat(usize::from(inner_width).max(1)), theme.dim())),
-            0,
-        ));
-    }
 
     let (tz, tf) = (state.config.timezone, state.config.time_format);
     let msg_gutter = message_gutter_width(tf);
@@ -1250,7 +1174,7 @@ fn build_messages_lines(
         ]),
         0,
     ));
-    (pinned_header, lines)
+    lines
 }
 
 fn build_activity_lines(state: &TuiState, theme: &Theme) -> Vec<AnnotatedLine> {

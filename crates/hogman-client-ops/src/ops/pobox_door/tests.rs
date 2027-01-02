@@ -412,7 +412,7 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
     );
 
     // Confirmed SAS with default-on hosting (client_only=false) succeeds without SERVER ceremony
-    // and issues auto 90-day CertGrant!
+    // and issues an auto CertGrant stamped with CERT_GRANT_NO_EXPIRY_UNIX!
     let approved = approve_pobox_join_drop(
         &mut fx.owner_store,
         &fx.owner_hot,
@@ -430,7 +430,28 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
     .await
     .unwrap();
     assert!(approved.is_host);
-    assert!(approved.auto_cert_grant_id.is_some());
+    let grant_id = approved
+        .auto_cert_grant_id
+        .expect("host join approval must issue auto CertGrant");
+    assert_eq!(
+        approved.auto_cert_expires_at_unix,
+        Some(hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX),
+        "M7: host join approval must stamp CERT_GRANT_NO_EXPIRY_UNIX"
+    );
+    let persisted_state = fx
+        .owner_store
+        .load_pen_authority_log_readonly(&fx.group_id)
+        .unwrap()
+        .expect("persisted authority log must exist");
+    let persisted_grant = persisted_state
+        .active_grants()
+        .get(&grant_id)
+        .expect("issued CertGrant must be persisted in Layer-0 AuthorityState");
+    assert_eq!(
+        persisted_grant.expires_at_unix,
+        hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX,
+        "M7: persisted Layer-0 CertGrant must carry CERT_GRANT_NO_EXPIRY_UNIX"
+    );
 }
 
 #[tokio::test]

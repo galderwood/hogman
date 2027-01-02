@@ -78,8 +78,6 @@ pub(in crate::cli) struct InitCommandArgs {
     pub device_name: Option<String>,
     pub registry: Option<Url>,
     pub relays: Vec<Url>,
-    pub server: bool,
-    pub client_only: bool,
     pub no_browser_open: bool,
     pub offline: bool,
     pub no_service: bool,
@@ -327,12 +325,10 @@ pub(crate) fn format_init_created_line(
 }
 
 /// Formats the crisp `"Ready!"` next-steps footer shown on successful human `hogman init`.
-pub(crate) fn format_init_ready_footer(enable_hosting: bool) -> String {
+pub(crate) fn format_init_ready_footer() -> String {
     let mut out = String::from("\nReady! Next steps:\n");
     out.push_str("  hogman vt100                     Open the live pen console\n");
-    if enable_hosting {
-        out.push_str("  hogman share <name> <target>     Share a web app, folder, or game\n");
-    }
+    out.push_str("  hogman share <name> <target>     Share a web app, folder, or game\n");
     out.push_str("  hogman open                      Invite someone to join");
     out
 }
@@ -355,8 +351,6 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         device_name,
         registry,
         relays,
-        server,
-        client_only,
         no_browser_open,
         offline,
         no_service,
@@ -369,9 +363,6 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         lock,
     } = args;
 
-    if server && client_only {
-        bail!("--server and --client-only cannot be combined");
-    }
     if ctx.password_file.as_deref() == Some(Path::new("-"))
         && (claim_code_stdin || admission_voucher_file.as_deref() == Some(Path::new("-")))
     {
@@ -379,8 +370,8 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             "--password-file - cannot be combined with --claim-code-stdin or --admission-voucher-file -; pass a 0600 file path instead"
         );
     }
-    // D-98: hosting is enabled by default on `hogman init` unless `--client-only` is passed.
-    let enable_hosting = !client_only;
+    // D-98 / D-136: `hogman init` always enables hosting on the founding desktop device.
+    let enable_hosting = true;
 
     if code.is_some() {
         if style::stderr_color(ctx.json) {
@@ -996,16 +987,13 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             }
         }
 
-        // D-98: when default hosting is enabled, immediately grant the founding device a
-        // 90-day Root-Pen ACME CertGrant (seq=2) so `hogman share` works with zero extra steps.
-        // B3: failures here are non-fatal so the recovery phrase is never lost.
+        // D-98 / D-135: when default hosting is enabled, immediately grant the founding device a
+        // Root-Pen ACME CertGrant (seq=2, valid until revoked) so `hogman share` works with zero
+        // extra steps. B3: failures here are non-fatal so the recovery phrase is never lost.
         if enable_hosting {
             let grant_res: anyhow::Result<u64> = async {
-                let now_unix = unix_now_secs();
                 let grant_id = GrantId::generate()?;
-                let expires_at_unix = now_unix.saturating_add(
-                    crate::ops::AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400),
-                );
+                let expires_at_unix = hogman_dag::CERT_GRANT_NO_EXPIRY_UNIX;
                 let ns1_grant_sig = sign_acme_root_grant(
                     &sk_owner,
                     &group_id,
@@ -1152,7 +1140,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         if owner_key_custody == OwnerCustodyKind::PasswordSealed {
             println!("✓ Owner key sealed with local owner password");
         }
-        println!("{}", format_init_ready_footer(enable_hosting));
+        println!("{}", format_init_ready_footer());
         if owner_key_custody != OwnerCustodyKind::PasswordSealed {
             println!(
                 "\nTip: run 'hogman pen lock' to protect your owner key with a local password."

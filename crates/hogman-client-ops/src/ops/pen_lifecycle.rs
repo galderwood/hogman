@@ -567,6 +567,15 @@ pub async fn execute_pen_cancel_delete(
         |_, _| Ok(()),
     )?;
 
+    if !cancelled_by_recovery
+        && let Some(ref client) = client_opt
+    {
+        let _ = super::cert_grants::migrate_legacy_finite_cert_grants_best_effort(
+            store, &mut state, client, &signer_sk,
+        )
+        .await;
+    }
+
     let mut gmk_restored = false;
     let has_device_kem = match load_device_hybrid_kem_opt(hot, rec.group_id) {
         Ok(Some(_)) => true,

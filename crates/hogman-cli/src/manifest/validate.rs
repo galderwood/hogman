@@ -209,7 +209,6 @@ pub struct ServicesPlan {
 #[derive(Debug, Clone)]
 pub struct PlannedManifest {
     pub manifest_display_path: PathBuf,
-    pub prune: bool,
     pub services: Option<ServicesPlan>,
     pub pens: Vec<PenPlan>,
 }
@@ -236,6 +235,25 @@ impl PlannedManifest {
     pub fn has_any_change(&self) -> bool {
         self.services.as_ref().is_some_and(|s| s.changed)
             || self.pens.iter().any(PenPlan::has_any_change)
+    }
+
+    pub fn removal_count(&self) -> usize {
+        let svc_removals = self.services.as_ref().map_or(0, |s| s.to_remove.len());
+        let pen_removals: usize = self
+            .pens
+            .iter()
+            .map(|p| {
+                p.diff_items
+                    .iter()
+                    .filter(|d| d.op == PlanDiffOp::Remove)
+                    .count()
+            })
+            .sum();
+        svc_removals.saturating_add(pen_removals)
+    }
+
+    pub fn has_any_removal(&self) -> bool {
+        self.removal_count() > 0
     }
 }
 
@@ -446,8 +464,8 @@ pub(crate) fn build_and_validate_services_plan(
     })
 }
 
-/// Synthesizes and fully validates the Phase 0 desired state, diffs, and elevations (`E1`–`E3`)
-/// for one pen.
+/// Synthesizes and fully validates the Phase 0 desired state, diffs, and elevations (`E1`–`E2`)
+/// for one declared pen (always reconciling to the exact declared set for that pen).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_and_validate_pen_plan(
     state_dir: &Path,
@@ -455,7 +473,6 @@ pub(crate) fn build_and_validate_pen_plan(
     rec: &PenClientRecord,
     authority_state: &AuthorityState,
     pen_manifest: &PenManifest,
-    prune: bool,
     other_pens_connect_binds: &HashSet<ConnectBindTarget>,
     other_pens_connect_count: usize,
 ) -> anyhow::Result<PenPlan> {
@@ -534,22 +551,11 @@ pub(crate) fn build_and_validate_pen_plan(
         .map(|c| (c.name.clone(), c))
         .collect();
 
-    // 1. Build base maps (empty on --prune; cloned from current on-disk state in additive mode).
-    let mut next_shares_map = if prune {
-        BTreeMap::new()
-    } else {
-        existing_shares_map.clone()
-    };
-    let mut next_streams_map = if prune {
-        BTreeMap::new()
-    } else {
-        existing_streams_map.clone()
-    };
-    let mut next_connects_map = if prune {
-        BTreeMap::new()
-    } else {
-        existing_connects_map.clone()
-    };
+    // 1. Build empty base maps: declared pens always reconcile to the exact set in hogman.toml
+    //    (unlisted live entries in a declared pen are pruned; undeclared pens are never touched).
+    let mut next_shares_map: BTreeMap<String, LocalShareSpec> = BTreeMap::new();
+    let mut next_streams_map: BTreeMap<String, LocalStreamSpec> = BTreeMap::new();
+    let mut next_connects_map: BTreeMap<String, LocalConnectSpec> = BTreeMap::new();
 
     // 2. Build static DialGuard (forbidding state_dir / keys / system prefixes) + folder roots.
     let mut unix_prefixes = vec![state_dir.to_path_buf(), state_dir.join("keys")];
@@ -767,14 +773,15 @@ pub(crate) fn build_and_validate_pen_plan(
                     newly_added_folder_or_lan: highlight,
                 });
             }
-            (Some(_), None) => {
+            (Some(ps), None) => {
                 shares_changed = true;
+                let (was_detail, badge, _) = describe_share_for_plan(&pen_slug, ps, false);
                 diff_items.push(PlanDiffItem {
                     op: PlanDiffOp::Remove,
                     category: "share",
                     name: slug.clone(),
-                    detail: "removed (--prune)".to_owned(),
-                    target_badge: None,
+                    detail: format!("removed (was {was_detail})"),
+                    target_badge: badge,
                     newly_added_folder_or_lan: None,
                 });
             }
@@ -837,14 +844,23 @@ pub(crate) fn build_and_validate_pen_plan(
                 });
                 check_listener_elevations(&pen_slug, None, ns, &mut elevations);
             }
-            (Some(_), None) => {
+            (Some(ps), None) => {
                 streams_changed = true;
+                let peers_desc =
+                    format_listener_peers_for_plan(ps, None, rec.directory.as_ref());
                 diff_items.push(PlanDiffItem {
                     op: PlanDiffOp::Remove,
                     category: "listener",
                     name: service.clone(),
-                    detail: "removed (--prune)".to_owned(),
-                    target_badge: None,
+                    detail: format!(
+                        "removed (was {})",
+                        format_listener_detail_for_plan(ps, &peers_desc)
+                    ),
+                    target_badge: if ps.target_addr.is_some() {
+                        Some("[loopback]")
+                    } else {
+                        None
+                    },
                     newly_added_folder_or_lan: None,
                 });
             }
@@ -925,14 +941,33 @@ pub(crate) fn build_and_validate_pen_plan(
                     newly_added_folder_or_lan: None,
                 });
             }
-            (Some(_), None) => {
+            (Some(pc), None) => {
                 connects_changed = true;
+                let peer_label = pc
+                    .peer_id
+                    .as_deref()
+                    .map(|p| format_peer_for_plan(p, rec.directory.as_ref()))
+                    .unwrap_or_else(|| "tofu".to_owned());
+                let exit_suffix = if pc.browser_exit {
+                    " [browser_exit]"
+                } else {
+                    ""
+                };
                 diff_items.push(PlanDiffItem {
                     op: PlanDiffOp::Remove,
                     category: "connect",
                     name: connect_name.clone(),
-                    detail: "removed (--prune)".to_owned(),
-                    target_badge: None,
+                    detail: format!(
+                        "removed (was {} -> {} service={}{exit_suffix})",
+                        format_connect_bind(pc),
+                        peer_label,
+                        pc.service
+                    ),
+                    target_badge: if pc.bind_tcp.is_some() {
+                        Some("[loopback]")
+                    } else {
+                        None
+                    },
                     newly_added_folder_or_lan: None,
                 });
             }
@@ -1711,16 +1746,11 @@ pub(crate) fn format_services_plan_section(svc_plan: &ServicesPlan) -> String {
 }
 
 /// Renders the human-readable Phase 0 apply plan (including `[loopback]`/`[LAN]` badges,
-/// informational folder/LAN banner, and `E1`–`E3` elevation warnings).
+/// informational folder/LAN banner, and `E1`–`E2` elevation warnings).
 pub fn format_apply_plan(plan: &PlannedManifest) -> String {
     let mut out = String::new();
-    let mode = if plan.prune {
-        "prune (pen-scoped replace)"
-    } else {
-        "additive upsert"
-    };
     out.push_str(&format!(
-        "Manifest: {}\nMode: {mode}\n",
+        "Manifest: {}\nMode: reconcile declared pens (prunes unlisted items in declared pens; undeclared pens untouched)\n",
         sanitize_cli_display(&plan.manifest_display_path.display().to_string())
     ));
 

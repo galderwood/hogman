@@ -204,22 +204,6 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         emit_ct_log_notice_once(&mut store, &out.group_id, &out.fqdn, ctx.json);
     }
 
-    // Opportunistic `<= 30d` CertGrant renewal for unsealed active owners (empty cache -> never prompts).
-    if !args.offline
-        && let Ok(owner) =
-            open_owner_vault_with_cache(&ctx.state_dir, Arc::new(OwnerUnlockCache::new()))
-    {
-        super::grant::maybe_renew_expiring_cert_grants_opportunistically(
-            ctx.allow_insecure_http,
-            ctx.json,
-            &mut store,
-            &owner,
-            out.group_id,
-            args.offline,
-        )
-        .await;
-    }
-
     // Unified single-daemon hosting (`G2`, `G8`, `#4665` §3): ensure `hogman-daemon` is
     // installed/started; its debounced `pens/*/shares.json` watcher picks up the share.
     super::service::maybe_auto_setup_daemon_on_share(ctx, args.offline);
@@ -442,15 +426,6 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
                 ctx.allow_insecure_http,
             )
             .await?;
-            super::grant::maybe_renew_expiring_cert_grants_opportunistically(
-                ctx.allow_insecure_http,
-                ctx.json,
-                &mut store,
-                &owner,
-                out.group_id,
-                offline,
-            )
-            .await;
 
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
@@ -502,8 +477,9 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
                 }
                 if !out.has_active_cert_grant {
                     eprintln!(
-                        "note: assigned server does not currently hold an active CertGrant; clients will route once a grant is active (`hogman issue-grant --pen {}`).",
-                        sanitize_cli_display(&out.pen_slug)
+                        "note: assigned server does not currently hold an active CertGrant; clients will route once a grant is active (`hogman issue-grant --pen {} --server {}`).",
+                        sanitize_cli_display(&out.pen_slug),
+                        out.host_pubkey.to_hex(),
                     );
                 }
             }

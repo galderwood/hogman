@@ -2570,7 +2570,7 @@ async fn pr3_api_sock_shares_exposes_stream_services_and_events_emits_stream_sha
     std::fs::write(
         &add_stream_toml,
         format!(
-            "version = 1\n\n[pens.apilab.listeners.tickets]\ntarget = \"127.0.0.1:18099\"\nallow = [\"{}\"]\nhttp_identity = true\n",
+            "version = 1\n\n[pens.apilab.shares.docs]\ntarget = \"http://127.0.0.1:18080\"\n\n[pens.apilab.listeners.tickets]\ntarget = \"127.0.0.1:18099\"\nallow = [\"{}\"]\nhttp_identity = true\n",
             client_pk.to_hex()
         ),
     )
@@ -2639,9 +2639,9 @@ async fn pr3_api_sock_shares_exposes_stream_services_and_events_emits_stream_sha
     assert_eq!(ss1[0]["allow_relay"], false);
     assert_eq!(ss1[0]["local_owned"], false);
 
-    // 4. Host removes persistent stream `tickets` via `hogman apply --prune` (preserving `docs`) ->
-    //    Bob syncs -> `api.sock` `/v1/events` receives `StreamShareUpdated(action="removed")` AND
-    //    `stream_services[]` is empty!
+    // 4. Host removes persistent stream `tickets` via `hogman apply` (pruning unlisted items in
+    //    declared pen `apilab` while preserving `docs`) -> Bob syncs -> `api.sock` `/v1/events`
+    //    receives `StreamShareUpdated(action="removed")` AND `stream_services[]` is empty!
     let rem_stream_toml = work.path().join("rem-stream.toml");
     std::fs::write(
         &rem_stream_toml,
@@ -2655,7 +2655,6 @@ async fn pr3_api_sock_shares_exposes_stream_services_and_events_emits_stream_sha
             "--json",
             "apply",
             rem_stream_toml.to_str().unwrap(),
-            "--prune",
             "--yes",
         ],
     )

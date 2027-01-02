@@ -247,3 +247,49 @@ pub struct EntriesMeta {
     pub pinned_relay_url: String,
     pub allowed_relay_urls: Vec<String>,
 }
+
+/// Success response returned by `POST /v2/recovery/challenge` (`D-134`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryChallengeResponse {
+    pub challenge_hex: String,
+    pub expires_at_unix: i64,
+}
+
+/// Wire request body for `POST /v2/recovery/lookup` (strictly slug-blind: zero `pen_slug`).
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct RecoveryLookupRequest<'a> {
+    pub(super) challenge_hex: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct WireRecoveryLookupResponse {
+    pub(super) group_id: String,
+    #[serde(default)]
+    pub(super) pinned_relay_url: String,
+    #[serde(default)]
+    pub(super) allowed_relay_urls: Vec<String>,
+    #[serde(default)]
+    pub(super) recovery_wrap_owner_epoch: Option<u64>,
+    #[serde(default)]
+    pub(super) recovery_wrap_gmk_epoch: Option<u64>,
+    #[serde(default)]
+    pub(super) recovery_wrap_cbor_hex: Option<String>,
+}
+
+/// Optional current-epoch `recovery_wrap` returned alongside `POST /v2/recovery/lookup`
+/// (`None` on pre-upgrade compacted pens).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryLookupWrap {
+    pub owner_epoch: u64,
+    pub gmk_epoch: u64,
+    pub wrapped_gmk: WrappedGmk,
+}
+
+/// Verified response returned by `POST /v2/recovery/lookup` (`D-134`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryLookupResponse {
+    pub group_id: GroupId,
+    pub pinned_relay_url: String,
+    pub allowed_relay_urls: Vec<String>,
+    pub recovery_wrap: Option<RecoveryLookupWrap>,
+}

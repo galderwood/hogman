@@ -33,8 +33,8 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
     // 3. Safari iCloud Private Relay conflict check on macOS.
     check_private_relay(config, &mut checks).await;
 
-    // 4. Local client state, quarantine/equivocation, CertGrant expiry (<= 14d),
-    //    `cert_status.json` health (5), stale staged recovery keys, and orphaned share pins.
+    // 4. Local client state, quarantine/equivocation, `cert_status.json` health (5),
+    //    stale staged recovery keys, and orphaned share pins.
     if let Some(state_dir) = &config.state_dir {
         check_client_state(state_dir, &mut checks);
         check_orphaned_share_pins(state_dir, &mut checks);

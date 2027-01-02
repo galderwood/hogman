@@ -1036,9 +1036,9 @@ fn surface_area_lockfile_outbound_http_client_builders_and_discipline() {
     let expected_builders: BTreeMap<String, usize> = [
         ("crates/hogman-acme/src/client/mod.rs", 1),
         ("crates/hogman-acme/src/ns1/client.rs", 1),
-        ("crates/hogman-cli/src/cli/admission.rs", 2),
         ("crates/hogman-cli/src/update/download.rs", 1),
         ("crates/hogman-client-core/src/registry_client/client.rs", 1),
+        ("crates/hogman-client-core/src/signup_client.rs", 2),
         ("crates/hogman-daemon/src/daemon/sync_loop.rs", 1),
     ]
     .into_iter()

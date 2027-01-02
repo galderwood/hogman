@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use anyhow::bail;
 use serde::Serialize;
 
+use hogman_client_core::sanitize_cli_display;
 use hogman_dag::{
     Ed25519PublicKey, Gmk, GroupId, LogOp, MAX_ADDITIONAL_REVOKE_DEVICES, PROTOCOL_VERSION,
     RevokeDeviceOp, SigAlg, UnsignedLogEntry, compute_key_commit, encrypt_directory,
@@ -381,4 +382,457 @@ pub async fn kick_device(
 ) -> anyhow::Result<KickDeviceOutcome> {
     let target_pk = Ed25519PublicKey::from_hex(device_pubkey_hex)?;
     kick_devices(store, hot, owner, pen_slug, &[target_pk], allow_insecure_http).await
+}
+
+const MAX_ATOMIC_KICK_DEVICES: usize = MAX_ADDITIONAL_REVOKE_DEVICES + 1;
+
+/// Parsed user kick target specification (`#6371`, `#6372`, `#6374`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KickTargetSpec {
+    /// `kick alice` / `kick @alice`: revoke ALL active devices of a member.
+    WholeMember { raw_handle: String },
+    /// `kick alice --device`: pick one active device (interactive picker / non-TTY fail-closed).
+    PickMemberDevice { raw_handle: String },
+    /// `kick @alice/laptop` or `kick alice --device laptop|<16..64-hex>`.
+    MemberDevice {
+        raw_handle: String,
+        raw_device: String,
+    },
+    /// `kick <64-hex>` or `kick --device <64-hex>`.
+    ExactPubkey { pubkey: Ed25519PublicKey },
+    /// `kick --device <non-64-hex-no-slash>` with no positional handle (fail-closed + hint).
+    BareDeviceWithoutHandle { raw_device: String },
+}
+
+/// Risk classification driving confirmation escalation (`KICK` vs `[y/N]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KickRiskAssessment {
+    pub any_host: bool,
+    pub any_owner_handle: bool,
+    pub require_exact_kick_confirmation: bool,
+}
+
+impl KickRiskAssessment {
+    pub fn assess(
+        selected: &[ResolvedDeviceCandidate],
+        owner_handle: Option<&str>,
+        is_whole_member: bool,
+    ) -> Self {
+        let any_host = selected.iter().any(|c| c.is_host);
+        let any_owner_handle = selected
+            .iter()
+            .any(|c| is_owner_handle_candidate(c, owner_handle));
+        let require_exact_kick_confirmation =
+            any_host || any_owner_handle || (is_whole_member && selected.len() > 1);
+        Self {
+            any_host,
+            any_owner_handle,
+            require_exact_kick_confirmation,
+        }
+    }
+}
+
+/// Headless resolution outcome of [`resolve_kick_target`].
+#[derive(Debug, Clone)]
+pub enum KickResolution {
+    /// Ready to confirm and revoke.
+    Selected {
+        devices: Vec<ResolvedDeviceCandidate>,
+        expected_handle: Option<String>,
+        risk: KickRiskAssessment,
+    },
+    /// Caller must present a device picker over `pickable` (or fail closed when non-interactive).
+    NeedsDevicePick {
+        handle: String,
+        pickable: Vec<ResolvedDeviceCandidate>,
+    },
+}
+
+fn is_exact_64_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn strip_optional_leading_at(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix('@').unwrap_or(trimmed)
+}
+
+fn parse_handle_slash_device(raw: &str) -> anyhow::Result<(String, String)> {
+    let (h_raw, d_raw) = raw.split_once('/').expect("caller verified '/'");
+    if d_raw.contains('/') {
+        bail!(
+            "invalid device target '{}'; expected '@<handle>/<device>'",
+            sanitize_cli_display(raw)
+        );
+    }
+    let h = h_raw.trim();
+    let d = d_raw.trim();
+    if h.is_empty() || d.is_empty() {
+        bail!(
+            "invalid device target '{}'; expected '@<handle>/<device>'",
+            sanitize_cli_display(raw)
+        );
+    }
+    Ok((h.to_owned(), d.to_owned()))
+}
+
+fn parse_exact_pk(raw: &str) -> anyhow::Result<Ed25519PublicKey> {
+    let pk = Ed25519PublicKey::from_hex(&raw.to_ascii_lowercase())?;
+    pk.validate()?;
+    Ok(pk)
+}
+
+/// Parses `(target, device)` arguments into a structured [`KickTargetSpec`].
+pub fn parse_kick_target(
+    pen: &str,
+    target: Option<String>,
+    device: Option<Option<String>>,
+) -> anyhow::Result<KickTargetSpec> {
+    match (target, device) {
+        (None, None) => bail!(
+            "pass a target member handle (`alice` / `@alice`), single device (`@alice/laptop`), or 64-hex pubkey (e.g. `hogman kick --pen {} alice`)",
+            sanitize_cli_display(pen)
+        ),
+        (None, Some(None)) => bail!(
+            "pass a member handle with `--device` (e.g. `hogman kick --pen {} alice --device`)",
+            sanitize_cli_display(pen)
+        ),
+        (None, Some(Some(raw_d))) => {
+            let d = raw_d.trim();
+            if d.is_empty() {
+                bail!("--device selector must not be empty");
+            }
+            if is_exact_64_hex(d) {
+                Ok(KickTargetSpec::ExactPubkey { pubkey: parse_exact_pk(d)? })
+            } else if d.contains('/') {
+                let (raw_handle, raw_device) = parse_handle_slash_device(d)?;
+                Ok(KickTargetSpec::MemberDevice { raw_handle, raw_device })
+            } else {
+                Ok(KickTargetSpec::BareDeviceWithoutHandle { raw_device: d.to_owned() })
+            }
+        }
+        (Some(raw_t), dev_opt) => {
+            let t = raw_t.trim();
+            if t.is_empty() {
+                bail!("kick target must not be empty");
+            }
+            if is_exact_64_hex(t) {
+                if dev_opt.is_some() {
+                    bail!(
+                        "cannot combine exact 64-hex pubkey target '{}' with `--device`",
+                        sanitize_cli_display(t)
+                    );
+                }
+                return Ok(KickTargetSpec::ExactPubkey { pubkey: parse_exact_pk(t)? });
+            }
+            if t.contains('/') {
+                if dev_opt.is_some() {
+                    bail!(
+                        "cannot combine '@handle/device' target '{}' with `--device`; use either '{}' or `hogman kick <handle> --device <device>`",
+                        sanitize_cli_display(t),
+                        sanitize_cli_display(t),
+                    );
+                }
+                let (raw_handle, raw_device) = parse_handle_slash_device(t)?;
+                return Ok(KickTargetSpec::MemberDevice { raw_handle, raw_device });
+            }
+            match dev_opt {
+                None => Ok(KickTargetSpec::WholeMember { raw_handle: t.to_owned() }),
+                Some(None) => Ok(KickTargetSpec::PickMemberDevice { raw_handle: t.to_owned() }),
+                Some(Some(raw_d)) => {
+                    let d = raw_d.trim();
+                    if d.is_empty() {
+                        bail!("--device selector must not be empty");
+                    }
+                    Ok(KickTargetSpec::MemberDevice {
+                        raw_handle: t.to_owned(),
+                        raw_device: d.to_owned(),
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn active_devices_matching_handle(
+    prepared: &PreparedKickState,
+    norm_handle: &str,
+) -> Vec<ResolvedDeviceCandidate> {
+    prepared
+        .active_devices
+        .iter()
+        .filter(|c| {
+            c.handle
+                .as_deref()
+                .and_then(|h| normalize_member_handle(h).ok())
+                .is_some_and(|h| h == norm_handle)
+        })
+        .cloned()
+        .collect()
+}
+
+fn active_devices_matching_name<'a>(
+    prepared: &'a PreparedKickState,
+    raw_name: &str,
+) -> Vec<&'a ResolvedDeviceCandidate> {
+    prepared
+        .active_devices
+        .iter()
+        .filter(|c| {
+            c.device_name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(raw_name))
+        })
+        .collect()
+}
+
+fn format_missing_handle_error(prepared: &PreparedKickState, raw_query: &str) -> anyhow::Error {
+    let safe_q = sanitize_cli_display(raw_query);
+    let safe_pen = sanitize_cli_display(&prepared.pen_slug);
+    let name_matches = active_devices_matching_name(prepared, raw_query);
+    if !name_matches.is_empty() {
+        let non_self: Vec<&ResolvedDeviceCandidate> = name_matches
+            .iter()
+            .copied()
+            .filter(|c| c.device_pubkey != prepared.owner_device_pubkey)
+            .collect();
+        if non_self.is_empty() {
+            return anyhow::anyhow!(
+                "no member handle '{safe_q}' found in pen '{safe_pen}' (device '{safe_q}' is the active owner device; use 'hogman pen recover' to rotate owner keys)"
+            );
+        }
+        if non_self.len() == 1 {
+            let c = non_self[0];
+            if let (Some(h), Some(d)) = (c.handle.as_deref(), c.device_name.as_deref()) {
+                let sh = sanitize_cli_display(h);
+                let sd = sanitize_cli_display(d);
+                return anyhow::anyhow!(
+                    "no member handle '{safe_q}' found in pen '{safe_pen}' (did you mean 'hogman kick @{sh}/{sd}' or 'hogman kick {sh} --device {sd}'?)"
+                );
+            }
+        }
+        let listing = non_self
+            .iter()
+            .map(|c| {
+                let h = sanitize_cli_display(c.handle.as_deref().unwrap_or("<unknown>"));
+                let d = sanitize_cli_display(c.device_name.as_deref().unwrap_or("<unknown>"));
+                format!("@{h}/{d}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return anyhow::anyhow!(
+            "no member handle '{safe_q}' found in pen '{safe_pen}' (found device(s): {listing} — run 'hogman kick @<handle>/<device>' or 'hogman kick <handle> --device <name>' to revoke a single device)"
+        );
+    }
+    anyhow::anyhow!("no active member handle '{safe_q}' found in pen '{safe_pen}'")
+}
+
+/// Returns `true` when `cand` belongs to the owner's handle (failing safe to `true` when the
+/// owner's own handle cannot be verified from the directory).
+pub fn is_owner_handle_candidate(
+    cand: &ResolvedDeviceCandidate,
+    owner_handle: Option<&str>,
+) -> bool {
+    match owner_handle {
+        None => true,
+        Some(oh) => cand
+            .handle
+            .as_deref()
+            .and_then(|h| normalize_member_handle(h).ok())
+            .is_some_and(|h| h == oh),
+    }
+}
+
+/// Narrows `candidates` by a `--device` selector (16..=64-hex pubkey prefix or case-insensitive
+/// device name), failing closed on zero or ambiguous matches.
+pub fn narrow_kick_candidates(
+    candidates: &[ResolvedDeviceCandidate],
+    raw_device: &str,
+) -> anyhow::Result<Vec<ResolvedDeviceCandidate>> {
+    let trimmed = raw_device.trim();
+    if trimmed.is_empty() {
+        bail!("--device selector must not be empty");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_hex_selector =
+        (16..=64).contains(&lower.len()) && lower.bytes().all(|b| b.is_ascii_hexdigit());
+
+    let mut matched = Vec::new();
+    for c in candidates {
+        if is_hex_selector && c.device_pubkey.to_hex().starts_with(&lower) {
+            matched.push(c.clone());
+            continue;
+        }
+        if c.device_name
+            .as_deref()
+            .is_some_and(|dn| dn.eq_ignore_ascii_case(trimmed))
+        {
+            matched.push(c.clone());
+        }
+    }
+    match matched.len() {
+        0 => bail!(
+            "no active device for this target matches --device '{}'",
+            sanitize_cli_display(trimmed)
+        ),
+        1 => Ok(matched),
+        _ => bail!(
+            "--device '{}' matched {} devices; pass the exact 64-hex pubkey",
+            sanitize_cli_display(trimmed),
+            matched.len()
+        ),
+    }
+}
+
+fn resolve_member_handle_devices(
+    prepared: &PreparedKickState,
+    raw_handle: &str,
+) -> anyhow::Result<(String, Vec<ResolvedDeviceCandidate>)> {
+    let stripped = strip_optional_leading_at(raw_handle);
+    let norm_handle = match normalize_member_handle(stripped) {
+        Ok(h) => h,
+        Err(_) => return Err(format_missing_handle_error(prepared, stripped)),
+    };
+    let devices = active_devices_matching_handle(prepared, &norm_handle);
+    if devices.is_empty() {
+        return Err(format_missing_handle_error(prepared, stripped));
+    }
+    Ok((norm_handle, devices))
+}
+
+/// Resolves a parsed [`KickTargetSpec`] against [`PreparedKickState`], enforcing hoisted
+/// owner-handle protection, self-kick refusal, batch size limits, and risk classification.
+pub fn resolve_kick_target(
+    prepared: &PreparedKickState,
+    spec: KickTargetSpec,
+) -> anyhow::Result<KickResolution> {
+    let (devices, expected_handle) = match spec {
+        KickTargetSpec::BareDeviceWithoutHandle { raw_device } => {
+            let stripped = strip_optional_leading_at(&raw_device);
+            if let Ok(norm_h) = normalize_member_handle(stripped)
+                && !active_devices_matching_handle(prepared, &norm_h).is_empty()
+            {
+                let sh = sanitize_cli_display(&norm_h);
+                bail!(
+                    "'--device' expects a device selector after the member handle; to pick a device for '@{sh}', run `hogman kick {sh} --device` or `hogman kick {sh} --device <name>`"
+                );
+            }
+            let non_self: Vec<&ResolvedDeviceCandidate> =
+                active_devices_matching_name(prepared, &raw_device)
+                    .into_iter()
+                    .filter(|c| c.device_pubkey != prepared.owner_device_pubkey)
+                    .collect();
+            if non_self.len() == 1
+                && let (Some(h), Some(d)) = (
+                    non_self[0].handle.as_deref(),
+                    non_self[0].device_name.as_deref(),
+                )
+            {
+                let (sh, sd) = (sanitize_cli_display(h), sanitize_cli_display(d));
+                bail!(
+                    "pass a member handle with '--device' (did you mean `hogman kick @{sh}/{sd}` or `hogman kick {sh} --device {sd}`?)"
+                );
+            }
+            bail!(
+                "pass a member handle with `--device` (e.g. `hogman kick --pen {} alice --device <name>`), or pass an exact 64-hex pubkey",
+                sanitize_cli_display(&prepared.pen_slug)
+            );
+        }
+        KickTargetSpec::ExactPubkey { pubkey } => {
+            if pubkey == prepared.owner_device_pubkey {
+                bail!(
+                    "cannot kick the active owner device; use 'hogman pen recover' to rotate owner keys"
+                );
+            }
+            let Some(cand) = prepared
+                .active_devices
+                .iter()
+                .find(|c| c.device_pubkey == pubkey)
+                .cloned()
+            else {
+                bail!(
+                    "device {} is not an active device in pen '{}'",
+                    pubkey.to_hex(),
+                    sanitize_cli_display(&prepared.pen_slug)
+                );
+            };
+            (vec![cand], None)
+        }
+        KickTargetSpec::WholeMember { raw_handle } => {
+            let Some(ref resolved_owner_handle) = prepared.owner_handle else {
+                bail!(
+                    "refusing whole-member kick: unable to verify the owner's own handle from the pen directory; revoke devices individually via 'hogman kick @<handle>/<device>' or 'hogman kick <64-hex>'"
+                );
+            };
+            let stripped = strip_optional_leading_at(&raw_handle);
+            let norm_handle = match normalize_member_handle(stripped) {
+                Ok(h) => h,
+                Err(_) => return Err(format_missing_handle_error(prepared, stripped)),
+            };
+            if resolved_owner_handle == &norm_handle {
+                let sh = sanitize_cli_display(&norm_handle);
+                bail!(
+                    "refusing to kick the owner's own handle '@{sh}'; revoke individual secondary owner devices explicitly via 'hogman kick @{sh}/<device>' or 'hogman kick {sh} --device' (or run 'hogman pen recover' to rotate owner keys)"
+                );
+            }
+            let devices = active_devices_matching_handle(prepared, &norm_handle);
+            if devices.is_empty() {
+                return Err(format_missing_handle_error(prepared, stripped));
+            }
+            if devices.len() > MAX_ATOMIC_KICK_DEVICES {
+                let sh = sanitize_cli_display(&norm_handle);
+                bail!(
+                    "member '@{sh}' has {} active devices, exceeding the single-op limit of {MAX_ATOMIC_KICK_DEVICES}; revoke devices in batches via 'hogman kick @{sh}/<device>'",
+                    devices.len()
+                );
+            }
+            (devices, Some(norm_handle))
+        }
+        KickTargetSpec::PickMemberDevice { raw_handle } => {
+            let (norm_handle, all_for_handle) =
+                resolve_member_handle_devices(prepared, &raw_handle)?;
+            let pickable: Vec<ResolvedDeviceCandidate> = all_for_handle
+                .into_iter()
+                .filter(|c| c.device_pubkey != prepared.owner_device_pubkey)
+                .collect();
+            if pickable.is_empty() {
+                let sh = sanitize_cli_display(&norm_handle);
+                bail!(
+                    "owner handle '@{sh}' has no secondary devices to kick (cannot kick the active owner device; use 'hogman pen recover' to rotate owner keys)"
+                );
+            }
+            return Ok(KickResolution::NeedsDevicePick {
+                handle: norm_handle,
+                pickable,
+            });
+        }
+        KickTargetSpec::MemberDevice {
+            raw_handle,
+            raw_device,
+        } => {
+            let (_norm_handle, all_for_handle) =
+                resolve_member_handle_devices(prepared, &raw_handle)?;
+            (narrow_kick_candidates(&all_for_handle, &raw_device)?, None)
+        }
+    };
+
+    if devices.is_empty() {
+        bail!("no revocable active devices matched target");
+    }
+    if devices
+        .iter()
+        .any(|c| c.device_pubkey == prepared.owner_device_pubkey)
+    {
+        bail!("cannot kick the active owner device; use 'hogman pen recover' to rotate owner keys");
+    }
+    let risk = KickRiskAssessment::assess(
+        &devices,
+        prepared.owner_handle.as_deref(),
+        expected_handle.is_some(),
+    );
+    Ok(KickResolution::Selected {
+        devices,
+        expected_handle,
+        risk,
+    })
 }

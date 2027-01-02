@@ -23,13 +23,11 @@ use serde::Serialize;
 
 use hogman_dag::{
     AuthorityState, DirectorySnapshot, Ed25519PublicKey, format_device_name_for_render,
-    normalize_member_handle, sanitize_device_name_for_render,
+    sanitize_device_name_for_render,
 };
 use hogman_hostd::config::LocalAllowedPeers;
 use hogman_hostd::ssrf::unmap_ip;
 use hogman_net::target_validation::is_denied_game_port;
-
-use crate::ops::device_name_matches_query;
 
 use super::CliContext;
 use super::args::{ConnectArgs, ConnectCommand, ListenArgs, ListenCommand, StreamArgs, StreamCommand};
@@ -42,43 +40,16 @@ pub enum StreamEndpointArg {
     Unix(PathBuf),
 }
 
-/// Verified Layer-0 peer resolved once at CLI startup from either a 64-hex `peer_id`
-/// or an unambiguous `@handle/device` selector.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedStreamPeer {
-    pub peer_id: Ed25519PublicKey,
-    pub handle: Option<String>,
-    pub device_name: Option<String>,
-    pub is_host: bool,
-    pub short_fingerprint: String,
-}
-
-impl ResolvedStreamPeer {
-    /// Human-readable label for startup audit output on stderr.
-    pub fn display_label(&self) -> String {
-        let hex = self.peer_id.to_hex();
-        match (&self.handle, &self.device_name) {
-            (Some(h), Some(d)) => format!(
-                "{hex} (@{}/{} [{}])",
-                sanitize_cli_display(h),
-                sanitize_cli_display(d),
-                self.short_fingerprint
-            ),
-            _ => format!("{hex} ([{}])", self.short_fingerprint),
-        }
-    }
-}
-
-fn short_fingerprint(pk: &Ed25519PublicKey) -> String {
-    let hex_str = pk.to_hex().to_ascii_uppercase();
-    format!("{}-{}", &hex_str[0..4], &hex_str[4..8])
-}
+pub use crate::ops::{
+    ResolvedPenPeer as ResolvedStreamPeer, resolve_pen_peer_selector as resolve_stream_peer_arg,
+    verify_pen_active_and_load_state,
+};
 
 fn format_short_peer_label(
     directory: Option<&DirectorySnapshot>,
     pk: &Ed25519PublicKey,
 ) -> String {
-    let fp = short_fingerprint(pk);
+    let fp = crate::ops::format_short_device_fingerprint(pk);
     match directory.and_then(|d| d.members.get(pk)) {
         Some(profile) => format!(
             "@{}/{} [{}]",
@@ -100,7 +71,7 @@ fn format_peer_handle_device_for_error(
             sanitize_cli_display(&sanitize_device_name_for_render(&profile.handle)),
             sanitize_cli_display(&format_device_name_for_render(&profile.device_name, pk)),
         ),
-        None => format!("[{}]", short_fingerprint(pk)),
+        None => format!("[{}]", crate::ops::format_short_device_fingerprint(pk)),
     }
 }
 
@@ -137,7 +108,7 @@ pub(crate) fn format_connect_stdio_target_banner(
     host_pk: &Ed25519PublicKey,
     pen_slug: &str,
 ) -> String {
-    let fp = short_fingerprint(host_pk);
+    let fp = crate::ops::format_short_device_fingerprint(host_pk);
     let safe_svc = sanitize_cli_display(service);
     let safe_pen = sanitize_cli_display(pen_slug);
     let target_desc = match directory.and_then(|d| d.members.get(host_pk)) {
@@ -170,192 +141,6 @@ pub(crate) fn format_connect_transport_error(
         )
     } else {
         anyhow::anyhow!("connect to peer {peer_prefix} service '{safe_svc}' failed: {raw_err}")
-    }
-}
-
-/// Resolves a CLI `--allow` / `--peer` argument strictly against verified Layer-0
-/// `state.active_devices()` and decrypted `DirectorySnapshot`:
-/// - Accepts a 64-hex `Ed25519PublicKey` (verified active in `state`; if `require_host`,
-///   verified `state.is_host_active`).
-/// - Accepts `@handle/device` or `handle/device` (strips optional single leading `@`, splits
-///   on first `/`, matches `normalize_member_handle` + `device_name_matches_query`).
-/// - Fails closed on bare `@handle` (without `/device`), listing every active device under
-///   that handle so the caller can pick an exact `@handle/device`.
-/// - Fails closed on ambiguity, listing every matching active device's `[XXXX-XXXX]`
-///   short fingerprint AND full 64-hex `peer_id` so the user can disambiguate cleanly.
-pub fn resolve_stream_peer_arg(
-    state: &AuthorityState,
-    directory: Option<&DirectorySnapshot>,
-    raw: &str,
-    require_host: bool,
-) -> anyhow::Result<ResolvedStreamPeer> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        bail!("peer selector must not be empty (expected 64-hex peer_id or @handle/device)");
-    }
-
-    // 1. Exact 64-hex Ed25519PublicKey.
-    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let pk = Ed25519PublicKey::from_hex(&trimmed.to_ascii_lowercase())?;
-        pk.validate()?;
-        if state.revoked_pubkeys().contains(&pk) {
-            bail!("peer {} has been revoked in this pen", pk.to_hex());
-        }
-        let Some(dev_rec) = state.active_devices().get(&pk) else {
-            bail!("peer {} is not an active device in this pen", pk.to_hex());
-        };
-        let is_host = dev_rec.is_host && state.is_host_active(&pk);
-        if require_host && !is_host {
-            bail!(
-                "peer {} is not an active server (is_host=true) in this pen",
-                pk.to_hex()
-            );
-        }
-        let profile = directory.and_then(|d| d.members.get(&pk));
-        return Ok(ResolvedStreamPeer {
-            peer_id: pk,
-            handle: profile.map(|p| sanitize_device_name_for_render(&p.handle)),
-            device_name: profile.map(|p| format_device_name_for_render(&p.device_name, &pk)),
-            is_host,
-            short_fingerprint: short_fingerprint(&pk),
-        });
-    }
-
-    // 2. `@handle/device` or `handle/device`.
-    let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
-    let Some((raw_handle, raw_device)) = stripped.split_once('/') else {
-        // Bare handle guard (§1.1.1): never silently expand `@alice` to all of Alice's devices;
-        // list every active device under `@alice` so the user can specify `@alice/<device>`.
-        if let Ok(norm_handle) = normalize_member_handle(stripped)
-            && let Some(dir) = directory
-        {
-            let mut active_devs: Vec<(String, String, bool)> = state
-                .active_devices()
-                .iter()
-                .filter_map(|(pk, dev_rec)| {
-                    let profile = dir.members.get(pk)?;
-                    if normalize_member_handle(&profile.handle).ok().as_deref()
-                        != Some(norm_handle.as_str())
-                    {
-                        return None;
-                    }
-                    let dev_name = format_device_name_for_render(&profile.device_name, pk);
-                    let is_host = dev_rec.is_host && state.is_host_active(pk);
-                    Some((dev_name, short_fingerprint(pk), is_host))
-                })
-                .collect();
-            active_devs.sort();
-            if !active_devs.is_empty() {
-                let mut listing = String::new();
-                for (dev_name, fp, is_host) in &active_devs {
-                    let host_tag = if *is_host { " (SERVER)" } else { "" };
-                    listing.push_str(&format!(
-                        "\n  - @{}/{} [{}]{host_tag}",
-                        sanitize_cli_display(&norm_handle),
-                        sanitize_cli_display(dev_name),
-                        fp
-                    ));
-                }
-                bail!(
-                    "invalid peer selector '{}': expected a 64-hex peer_id or @handle/device.\nActive devices for @{}:{listing}",
-                    sanitize_cli_display(trimmed),
-                    sanitize_cli_display(&norm_handle),
-                );
-            }
-        }
-        bail!(
-            "invalid peer selector '{}': expected a 64-hex peer_id or @handle/device",
-            sanitize_cli_display(trimmed)
-        );
-    };
-    let dev_query = raw_device.trim();
-    if raw_handle.trim().is_empty() || dev_query.is_empty() {
-        bail!(
-            "invalid peer selector '{}': expected a 64-hex peer_id or @handle/device",
-            sanitize_cli_display(trimmed)
-        );
-    }
-
-    let norm_handle = normalize_member_handle(raw_handle.trim())?;
-    let Some(dir) = directory else {
-        bail!(
-            "no decrypted pen directory available to resolve '{}'; run `hogman status --sync` or pass a 64-hex peer_id",
-            sanitize_cli_display(trimmed)
-        );
-    };
-
-    let mut matches: Vec<ResolvedStreamPeer> = Vec::new();
-    for (pk, dev_rec) in state.active_devices() {
-        let Some(profile) = dir.members.get(pk) else {
-            continue;
-        };
-        if normalize_member_handle(&profile.handle).ok().as_deref() != Some(norm_handle.as_str()) {
-            continue;
-        }
-        if !device_name_matches_query(&profile.device_name, dev_query) {
-            continue;
-        }
-        matches.push(ResolvedStreamPeer {
-            peer_id: *pk,
-            handle: Some(norm_handle.clone()),
-            device_name: Some(format_device_name_for_render(&profile.device_name, pk)),
-            is_host: dev_rec.is_host && state.is_host_active(pk),
-            short_fingerprint: short_fingerprint(pk),
-        });
-    }
-    matches.sort_by_key(|m| *m.peer_id.as_bytes());
-
-    match matches.len() {
-        0 => {
-            let revoked_match = dir.members.iter().any(|(pk, profile)| {
-                state.revoked_pubkeys().contains(pk)
-                    && normalize_member_handle(&profile.handle).ok().as_deref()
-                        == Some(norm_handle.as_str())
-                    && device_name_matches_query(&profile.device_name, dev_query)
-            });
-            if revoked_match {
-                bail!(
-                    "peer '@{}/{}' matches a revoked device in this pen",
-                    sanitize_cli_display(&norm_handle),
-                    sanitize_cli_display(dev_query)
-                );
-            }
-            bail!(
-                "no active device matching '@{}/{}' found in pen directory",
-                sanitize_cli_display(&norm_handle),
-                sanitize_cli_display(dev_query)
-            );
-        }
-        1 => {
-            let chosen = matches.remove(0);
-            if require_host && !chosen.is_host {
-                bail!(
-                    "peer '@{}/{}' [{}] ({}) is not an active server (is_host=true) in this pen",
-                    sanitize_cli_display(&norm_handle),
-                    sanitize_cli_display(chosen.device_name.as_deref().unwrap_or(dev_query)),
-                    chosen.short_fingerprint,
-                    chosen.peer_id.to_hex()
-                );
-            }
-            Ok(chosen)
-        }
-        n => {
-            let mut lines = String::new();
-            for cand in &matches {
-                let role = if cand.is_host { "SERVER" } else { "personal" };
-                lines.push_str(&format!(
-                    "\n  - @{}/{} [{}] ({role}) peer_id={}",
-                    sanitize_cli_display(&norm_handle),
-                    sanitize_cli_display(cand.device_name.as_deref().unwrap_or(dev_query)),
-                    cand.short_fingerprint,
-                    cand.peer_id.to_hex()
-                ));
-            }
-            bail!(
-                "peer selector '{}' is ambiguous ({n} matching active devices):{lines}\npass an exact 64-hex peer_id to disambiguate",
-                sanitize_cli_display(trimmed)
-            );
-        }
     }
 }
 
@@ -602,61 +387,6 @@ struct ConnectTrustJson {
     previous_peer_id: Option<String>,
 }
 
-pub(super) fn verify_pen_active_and_load_state(
-    store: &mut crate::state::ClientStore,
-    pen_slug: &str,
-) -> anyhow::Result<(crate::state::PenClientRecord, AuthorityState)> {
-    let rec = crate::ops::resolve_pen(store, pen_slug)?.clone();
-    match rec.status {
-        crate::state::PenLifecycleStatus::Active => {}
-        crate::state::PenLifecycleStatus::Quarantined { .. } => {
-            bail!(
-                "pen '{}' is quarantined; run `hogman pen recover --pen {}` first",
-                rec.pen_slug,
-                rec.pen_slug
-            );
-        }
-        crate::state::PenLifecycleStatus::PendingDelete { .. } => {
-            bail!(
-                "pen '{}' is pending deletion; run `hogman pen cancel-delete {}` first",
-                rec.pen_slug,
-                rec.pen_slug
-            );
-        }
-        crate::state::PenLifecycleStatus::Frozen { .. } => {
-            bail!(
-                "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
-                rec.pen_slug,
-                rec.pen_slug
-            );
-        }
-    }
-    let state = store
-        .load_pen_authority_log(&rec.group_id)?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no local pen state found for '{}'; run `hogman status --sync --pen {}` first",
-                rec.pen_slug,
-                rec.pen_slug
-            )
-        })?;
-    if state.is_frozen() {
-        bail!(
-            "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
-            rec.pen_slug,
-            rec.pen_slug
-        );
-    }
-    if state.is_pending_delete() {
-        bail!(
-            "pen '{}' is pending deletion; run `hogman pen cancel-delete {}` first",
-            rec.pen_slug,
-            rec.pen_slug
-        );
-    }
-    Ok((rec, state))
-}
-
 #[derive(Debug, Serialize)]
 struct StreamListenListJson {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -720,7 +450,7 @@ fn format_listen_not_host_error(
         .and_then(|d| d.members.get(&rec.device_pubkey));
     let device_display = profile
         .map(|p| format_device_name_for_render(&p.device_name, &rec.device_pubkey))
-        .unwrap_or_else(|| short_fingerprint(&rec.device_pubkey));
+        .unwrap_or_else(|| crate::ops::format_short_device_fingerprint(&rec.device_pubkey));
     let handle_display = profile
         .map(|p| sanitize_device_name_for_render(&p.handle))
         .unwrap_or_else(|| "<handle>".to_owned());
@@ -2220,6 +1950,7 @@ pub(super) async fn run_stream(ctx: &CliContext, args: StreamArgs) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::format_short_device_fingerprint as short_fingerprint;
     use clap::Parser;
     use hogman_dag::{
         AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash,

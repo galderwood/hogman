@@ -3,10 +3,17 @@
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
+use hogman_client_core::sanitize_cli_display;
 use hogman_dag::names::validate_pen_slug;
-use hogman_dag::{AuthorityState, DirectorySnapshot, Ed25519PublicKey, normalize_member_handle};
+use hogman_dag::{
+    AuthorityState, DirectorySnapshot, Ed25519PublicKey, format_device_name_for_render,
+    normalize_member_handle, sanitize_device_name_for_render,
+};
 
 use super::membership::format_device_fingerprint;
+use super::resolve_pen;
+use super::server::{device_name_matches_query, format_short_device_fingerprint};
+use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
 
 /// Parsed `<pen>` CLI/operation target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +152,37 @@ fn build_candidate(
 ///    handle after applying `require_host` and `exclude_device`).
 /// 3. Unique case-insensitive `device_name` match across eligible active candidates (returns
 ///    [`ResolvedDeviceMatch::Ambiguous`] if `> 1` match).
+fn parse_exact_64_hex_pubkey(trimmed: &str) -> anyhow::Result<Option<Ed25519PublicKey>> {
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let pk = Ed25519PublicKey::from_hex(&trimmed.to_ascii_lowercase())?;
+        pk.validate()?;
+        Ok(Some(pk))
+    } else {
+        Ok(None)
+    }
+}
+
+fn candidate_matches_handle(c: &ResolvedDeviceCandidate, norm_q: &str) -> bool {
+    c.handle
+        .as_deref()
+        .and_then(|h| normalize_member_handle(h).ok())
+        .is_some_and(|h| h == norm_q)
+}
+
+fn collect_sorted_active_candidates(
+    state: &AuthorityState,
+    dir: &DirectorySnapshot,
+) -> Vec<ResolvedDeviceCandidate> {
+    let mut all_active: Vec<ResolvedDeviceCandidate> = state
+        .active_devices()
+        .keys()
+        .copied()
+        .filter_map(|pk| build_candidate(state, dir, pk))
+        .collect();
+    all_active.sort_by_key(|a| a.device_pubkey);
+    all_active
+}
+
 pub fn resolve_target_devices(
     state: &AuthorityState,
     dir: &DirectorySnapshot,
@@ -156,10 +194,7 @@ pub fn resolve_target_devices(
         bail!("device/handle selector must not be empty");
     }
 
-    // 1. Exact 64-hex Ed25519PublicKey (bypasses `exclude_device`).
-    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let pk = Ed25519PublicKey::from_hex(&trimmed.to_ascii_lowercase())?;
-        pk.validate()?;
+    if let Some(pk) = parse_exact_64_hex_pubkey(trimmed)? {
         if !state.active_devices().contains_key(&pk) {
             bail!("device {} is not an active device in this pen", pk.to_hex());
         }
@@ -173,15 +208,7 @@ pub fn resolve_target_devices(
         return Ok(ResolvedDeviceMatch::ExactPubkey(cand));
     }
 
-    // Collect Layer-0-verified active devices (never accepting directory-only stale devices).
-    let mut all_active: Vec<ResolvedDeviceCandidate> = state
-        .active_devices()
-        .keys()
-        .copied()
-        .filter_map(|pk| build_candidate(state, dir, pk))
-        .collect();
-    all_active.sort_by_key(|a| a.device_pubkey);
-
+    let all_active = collect_sorted_active_candidates(state, dir);
     let eligible: Vec<ResolvedDeviceCandidate> = all_active
         .iter()
         .filter(|c| !opts.require_host || c.is_host)
@@ -189,26 +216,15 @@ pub fn resolve_target_devices(
         .cloned()
         .collect();
 
-    // 2. Exact normalized handle match in `dir.members`.
     if let Ok(norm_q) = normalize_member_handle(trimmed) {
         let matching_all: Vec<&ResolvedDeviceCandidate> = all_active
             .iter()
-            .filter(|c| {
-                c.handle
-                    .as_deref()
-                    .and_then(|h| normalize_member_handle(h).ok())
-                    .is_some_and(|h| h == norm_q)
-            })
+            .filter(|c| candidate_matches_handle(c, &norm_q))
             .collect();
         if !matching_all.is_empty() {
             let mut matching_eligible: Vec<ResolvedDeviceCandidate> = eligible
                 .iter()
-                .filter(|c| {
-                    c.handle
-                        .as_deref()
-                        .and_then(|h| normalize_member_handle(h).ok())
-                        .is_some_and(|h| h == norm_q)
-                })
+                .filter(|c| candidate_matches_handle(c, &norm_q))
                 .cloned()
                 .collect();
             if !matching_eligible.is_empty() {
@@ -395,10 +411,7 @@ pub fn resolve_host_device_selector(
         bail!("device selector must not be empty");
     }
 
-    // 1. Exact 64-hex Ed25519PublicKey.
-    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let pk = Ed25519PublicKey::from_hex(&trimmed.to_ascii_lowercase())?;
-        pk.validate()?;
+    if let Some(pk) = parse_exact_64_hex_pubkey(trimmed)? {
         if state.revoked_pubkeys().contains(&pk) {
             bail!(
                 "device {} has been revoked in this pen; target must be an active server (is_host=true)",
@@ -417,54 +430,25 @@ pub fn resolve_host_device_selector(
         return Ok(build_candidate(state, dir, pk).expect("active host device present"));
     }
 
-    // Collect Layer-0-verified active devices (never accepting stale directory-only entries).
-    let mut all_active: Vec<ResolvedDeviceCandidate> = state
-        .active_devices()
-        .keys()
-        .copied()
-        .filter_map(|pk| build_candidate(state, dir, pk))
-        .collect();
-    all_active.sort_by_key(|a| a.device_pubkey);
-
+    let all_active = collect_sorted_active_candidates(state, dir);
     let active_hosts: Vec<ResolvedDeviceCandidate> =
         all_active.iter().filter(|c| c.is_host).cloned().collect();
 
-    // 2. Exact normalized member handle match (succeeds iff unambiguous single active host).
-    if let Ok(norm_q) = normalize_member_handle(trimmed) {
-        let matching_all: Vec<&ResolvedDeviceCandidate> = all_active
+    if let Ok(norm_q) = normalize_member_handle(trimmed)
+        && all_active.iter().any(|c| candidate_matches_handle(c, &norm_q))
+    {
+        let mut host_matches: Vec<ResolvedDeviceCandidate> = active_hosts
             .iter()
-            .filter(|c| {
-                c.handle
-                    .as_deref()
-                    .and_then(|h| normalize_member_handle(h).ok())
-                    .is_some_and(|h| h == norm_q)
-            })
+            .filter(|c| candidate_matches_handle(c, &norm_q))
+            .cloned()
             .collect();
-        if !matching_all.is_empty() {
-            let mut host_matches: Vec<ResolvedDeviceCandidate> = active_hosts
-                .iter()
-                .filter(|c| {
-                    c.handle
-                        .as_deref()
-                        .and_then(|h| normalize_member_handle(h).ok())
-                        .is_some_and(|h| h == norm_q)
-                })
-                .cloned()
-                .collect();
-            match host_matches.len() {
-                1 => return Ok(host_matches.remove(0)),
-                0 => {
-                    bail!(
-                        "handle '{norm_q}' has no active server (is_host=true) devices in this pen"
-                    );
-                }
-                n => {
-                    bail!(
-                        "handle '{norm_q}' is ambiguous ({n} active servers: {}); specify a unique device name or pubkey",
-                        format_candidate_list(&host_matches)
-                    );
-                }
-            }
+        match host_matches.len() {
+            1 => return Ok(host_matches.remove(0)),
+            0 => bail!("handle '{norm_q}' has no active server (is_host=true) devices in this pen"),
+            n => bail!(
+                "handle '{norm_q}' is ambiguous ({n} active servers: {}); specify a unique device name or pubkey",
+                format_candidate_list(&host_matches)
+            ),
         }
     }
 
@@ -573,4 +557,269 @@ pub fn resolve_host_device_selector(
     }
 
     bail!("no active server (is_host=true) matching '{trimmed}' found in pen directory")
+}
+
+/// Verified Layer-0 peer resolved from either a 64-hex `peer_id` or an unambiguous
+/// `@handle/device` selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPenPeer {
+    pub peer_id: Ed25519PublicKey,
+    pub handle: Option<String>,
+    pub device_name: Option<String>,
+    pub is_host: bool,
+    pub short_fingerprint: String,
+}
+
+impl ResolvedPenPeer {
+    /// Human-readable label for startup audit output on stderr.
+    pub fn display_label(&self) -> String {
+        let hex = self.peer_id.to_hex();
+        match (&self.handle, &self.device_name) {
+            (Some(h), Some(d)) => format!(
+                "{hex} (@{}/{} [{}])",
+                sanitize_cli_display(h),
+                sanitize_cli_display(d),
+                self.short_fingerprint
+            ),
+            _ => format!("{hex} ([{}])", self.short_fingerprint),
+        }
+    }
+}
+
+/// Resolves a `--allow` / `--peer` selector strictly against verified Layer-0
+/// `state.active_devices()` and decrypted `DirectorySnapshot`:
+/// - Accepts a 64-hex `Ed25519PublicKey` (verified active in `state`; if `require_host`,
+///   verified `state.is_host_active`).
+/// - Accepts `@handle/device` or `handle/device` (strips optional single leading `@`, splits
+///   on first `/`, matches `normalize_member_handle` + `device_name_matches_query`).
+/// - Fails closed on bare `@handle` (without `/device`), listing every active device under
+///   that handle so the caller can pick an exact `@handle/device`.
+/// - Fails closed on ambiguity, listing every matching active device's `[XXXX-XXXX]`
+///   short fingerprint AND full 64-hex `peer_id` so the user can disambiguate cleanly.
+pub fn resolve_pen_peer_selector(
+    state: &AuthorityState,
+    directory: Option<&DirectorySnapshot>,
+    raw: &str,
+    require_host: bool,
+) -> anyhow::Result<ResolvedPenPeer> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("peer selector must not be empty (expected 64-hex peer_id or @handle/device)");
+    }
+
+    if let Some(pk) = parse_exact_64_hex_pubkey(trimmed)? {
+        if state.revoked_pubkeys().contains(&pk) {
+            bail!("peer {} has been revoked in this pen", pk.to_hex());
+        }
+        let Some(dev_rec) = state.active_devices().get(&pk) else {
+            bail!("peer {} is not an active device in this pen", pk.to_hex());
+        };
+        let is_host = dev_rec.is_host && state.is_host_active(&pk);
+        if require_host && !is_host {
+            bail!(
+                "peer {} is not an active server (is_host=true) in this pen",
+                pk.to_hex()
+            );
+        }
+        let profile = directory.and_then(|d| d.members.get(&pk));
+        return Ok(ResolvedPenPeer {
+            peer_id: pk,
+            handle: profile.map(|p| sanitize_device_name_for_render(&p.handle)),
+            device_name: profile.map(|p| format_device_name_for_render(&p.device_name, &pk)),
+            is_host,
+            short_fingerprint: format_short_device_fingerprint(&pk),
+        });
+    }
+
+    // 2. `@handle/device` or `handle/device`.
+    let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    let Some((raw_handle, raw_device)) = stripped.split_once('/') else {
+        if let Ok(norm_handle) = normalize_member_handle(stripped)
+            && let Some(dir) = directory
+        {
+            let mut active_devs: Vec<(String, String, bool)> = state
+                .active_devices()
+                .iter()
+                .filter_map(|(pk, dev_rec)| {
+                    let profile = dir.members.get(pk)?;
+                    if normalize_member_handle(&profile.handle).ok().as_deref()
+                        != Some(norm_handle.as_str())
+                    {
+                        return None;
+                    }
+                    let dev_name = format_device_name_for_render(&profile.device_name, pk);
+                    let is_host = dev_rec.is_host && state.is_host_active(pk);
+                    Some((dev_name, format_short_device_fingerprint(pk), is_host))
+                })
+                .collect();
+            active_devs.sort();
+            if !active_devs.is_empty() {
+                let mut listing = String::new();
+                for (dev_name, fp, is_host) in &active_devs {
+                    let host_tag = if *is_host { " (SERVER)" } else { "" };
+                    listing.push_str(&format!(
+                        "\n  - @{}/{} [{}]{host_tag}",
+                        sanitize_cli_display(&norm_handle),
+                        sanitize_cli_display(dev_name),
+                        fp
+                    ));
+                }
+                bail!(
+                    "invalid peer selector '{}': expected a 64-hex peer_id or @handle/device.\nActive devices for @{}:{listing}",
+                    sanitize_cli_display(trimmed),
+                    sanitize_cli_display(&norm_handle),
+                );
+            }
+        }
+        bail!(
+            "invalid peer selector '{}': expected a 64-hex peer_id or @handle/device",
+            sanitize_cli_display(trimmed)
+        );
+    };
+    let dev_query = raw_device.trim();
+    if raw_handle.trim().is_empty() || dev_query.is_empty() {
+        bail!(
+            "invalid peer selector '{}': expected a 64-hex peer_id or @handle/device",
+            sanitize_cli_display(trimmed)
+        );
+    }
+
+    let norm_handle = normalize_member_handle(raw_handle.trim())?;
+    let Some(dir) = directory else {
+        bail!(
+            "no decrypted pen directory available to resolve '{}'; run `hogman status --sync` or pass a 64-hex peer_id",
+            sanitize_cli_display(trimmed)
+        );
+    };
+
+    let mut matches: Vec<ResolvedPenPeer> = Vec::new();
+    for (pk, dev_rec) in state.active_devices() {
+        let Some(profile) = dir.members.get(pk) else {
+            continue;
+        };
+        if normalize_member_handle(&profile.handle).ok().as_deref() != Some(norm_handle.as_str()) {
+            continue;
+        }
+        if !device_name_matches_query(&profile.device_name, dev_query) {
+            continue;
+        }
+        matches.push(ResolvedPenPeer {
+            peer_id: *pk,
+            handle: Some(norm_handle.clone()),
+            device_name: Some(format_device_name_for_render(&profile.device_name, pk)),
+            is_host: dev_rec.is_host && state.is_host_active(pk),
+            short_fingerprint: format_short_device_fingerprint(pk),
+        });
+    }
+    matches.sort_by_key(|m| *m.peer_id.as_bytes());
+
+    match matches.len() {
+        0 => {
+            let revoked_match = dir.members.iter().any(|(pk, profile)| {
+                state.revoked_pubkeys().contains(pk)
+                    && normalize_member_handle(&profile.handle).ok().as_deref()
+                        == Some(norm_handle.as_str())
+                    && device_name_matches_query(&profile.device_name, dev_query)
+            });
+            if revoked_match {
+                bail!(
+                    "peer '@{}/{}' matches a revoked device in this pen",
+                    sanitize_cli_display(&norm_handle),
+                    sanitize_cli_display(dev_query)
+                );
+            }
+            bail!(
+                "no active device matching '@{}/{}' found in pen directory",
+                sanitize_cli_display(&norm_handle),
+                sanitize_cli_display(dev_query)
+            );
+        }
+        1 => {
+            let chosen = matches.remove(0);
+            if require_host && !chosen.is_host {
+                bail!(
+                    "peer '@{}/{}' [{}] ({}) is not an active server (is_host=true) in this pen",
+                    sanitize_cli_display(&norm_handle),
+                    sanitize_cli_display(chosen.device_name.as_deref().unwrap_or(dev_query)),
+                    chosen.short_fingerprint,
+                    chosen.peer_id.to_hex()
+                );
+            }
+            Ok(chosen)
+        }
+        n => {
+            let mut lines = String::new();
+            for cand in &matches {
+                let role = if cand.is_host { "SERVER" } else { "personal" };
+                lines.push_str(&format!(
+                    "\n  - @{}/{} [{}] ({role}) peer_id={}",
+                    sanitize_cli_display(&norm_handle),
+                    sanitize_cli_display(cand.device_name.as_deref().unwrap_or(dev_query)),
+                    cand.short_fingerprint,
+                    cand.peer_id.to_hex()
+                ));
+            }
+            bail!(
+                "peer selector '{}' is ambiguous ({n} matching active devices):{lines}\npass an exact 64-hex peer_id to disambiguate",
+                sanitize_cli_display(trimmed)
+            );
+        }
+    }
+}
+
+/// Verifies that `pen_slug` is locally active (not quarantined, pending deletion, or frozen)
+/// and loads its verified Layer-0 [`AuthorityState`].
+pub fn verify_pen_active_and_load_state(
+    store: &mut ClientStore,
+    pen_slug: &str,
+) -> anyhow::Result<(PenClientRecord, AuthorityState)> {
+    let rec = resolve_pen(store, pen_slug)?.clone();
+    match rec.status {
+        PenLifecycleStatus::Active => {}
+        PenLifecycleStatus::Quarantined { .. } => {
+            bail!(
+                "pen '{}' is quarantined; run `hogman pen recover --pen {}` first",
+                rec.pen_slug,
+                rec.pen_slug
+            );
+        }
+        PenLifecycleStatus::PendingDelete { .. } => {
+            bail!(
+                "pen '{}' is pending deletion; run `hogman pen cancel-delete {}` first",
+                rec.pen_slug,
+                rec.pen_slug
+            );
+        }
+        PenLifecycleStatus::Frozen { .. } => {
+            bail!(
+                "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
+                rec.pen_slug,
+                rec.pen_slug
+            );
+        }
+    }
+    let state = store
+        .load_pen_authority_log(&rec.group_id)?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no local pen state found for '{}'; run `hogman status --sync --pen {}` first",
+                rec.pen_slug,
+                rec.pen_slug
+            )
+        })?;
+    if state.is_frozen() {
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman pen recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
+            rec.pen_slug
+        );
+    }
+    if state.is_pending_delete() {
+        bail!(
+            "pen '{}' is pending deletion; run `hogman pen cancel-delete {}` first",
+            rec.pen_slug,
+            rec.pen_slug
+        );
+    }
+    Ok((rec, state))
 }

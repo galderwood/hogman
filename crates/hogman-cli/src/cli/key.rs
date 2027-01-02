@@ -5,18 +5,19 @@ use std::io::IsTerminal;
 use std::path::Path;
 
 use anyhow::bail;
-use serde::Serialize;
 use zeroize::Zeroizing;
 
 use hogman_dag::GroupId;
 
-use crate::ops::{
-    load_pending_owner_kem_keypair_opt, load_pending_owner_secret_key_opt, resolve_pen,
+#[cfg(test)]
+pub(crate) use crate::ops::rotate_vault_passwords_with_passwords;
+pub use crate::ops::{
+    collect_owner_vault_gids, commit_rotated_vault_passwords, lock_pens_with_password, resolve_pen,
+    unlock_all_sealed_targets, unlock_pen_to_plaintext_file_with_password,
 };
 use crate::state::{
-    ClientStore, OwnerCustodyKind, OwnerKeyVault, OwnerKeyVaultStore, UnlockedOwnerKeys,
-    open_owner_vault, seal_active_hgo1_bundle, seal_pending_hgo1_bundle,
-    unseal_active_hgo1_bundle, unseal_pending_hgo1_bundle, validate_new_owner_password,
+    ClientStore, OwnerCustodyKind, OwnerKeyVaultStore, open_owner_vault,
+    validate_new_owner_password,
 };
 
 use super::terminal::{
@@ -25,37 +26,20 @@ use super::terminal::{
 };
 use super::{CliContext, note_implicit_pen};
 
-/// Summary returned by [`lock_pens_with_password`].
-#[derive(Debug, Clone, Serialize)]
-pub struct KeyLockOutcome {
-    pub sealed_pens: Vec<String>,
-    pub cleaned_leftover_pens: Vec<String>,
-    pub already_locked_pens: Vec<String>,
-}
-
 pub(super) fn run_key_lock(ctx: &CliContext, pen: Option<String>, all: bool) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let vault = open_owner_vault(&ctx.state_dir)?;
 
     let target_gids: Vec<GroupId> = if all {
-        let mut pairs: Vec<(String, GroupId)> = Vec::new();
-        for rec in store.list_pens() {
-            let info = vault.inspect_owner_state(rec.group_id)?;
-            info.verify_custody_consistency(&rec.pen_slug, rec.owner_vault_sealed)?;
-            if info.custody != OwnerCustodyKind::Absent {
-                pairs.push((rec.pen_slug.clone(), rec.group_id));
-            }
-        }
-        pairs.sort();
-        if pairs.is_empty() {
+        let gids = collect_owner_vault_gids(&store, &vault, |c| c != OwnerCustodyKind::Absent)?;
+        if gids.is_empty() {
             bail!("no local pens with owner key material found");
         }
-        pairs.into_iter().map(|(_, gid)| gid).collect()
+        gids
     } else {
         let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
         note_implicit_pen(ctx, &resolved);
-        let rec = resolve_pen(&store, &resolved.pen)?;
-        vec![rec.group_id]
+        vec![resolve_pen(&store, &resolved.pen)?.group_id]
     };
 
     // Determine whether at least one target pen actually needs sealing (vs only leftover cleanup).
@@ -133,162 +117,6 @@ pub(super) fn run_key_lock(ctx: &CliContext, pen: Option<String>, all: bool) -> 
     Ok(())
 }
 
-/// Core testable implementation of `hogman key lock`.
-///
-/// Pre-seals all `HGO1` bundles and verifies round-trip decryption in memory BEFORE acquiring
-/// `.state.lock`, then commits `owner-vault-<gid>.key` + `rec.owner_vault_sealed = true`
-/// atomically and wipes legacy plaintext files strictly after commit.
-pub(crate) fn lock_pens_with_password(
-    store: &mut ClientStore,
-    vault: &OwnerKeyVault,
-    target_gids: &[GroupId],
-    password: Option<&str>,
-) -> anyhow::Result<KeyLockOutcome> {
-    struct PreparedLock {
-        gid: GroupId,
-        slug: String,
-        active_sealed: Zeroizing<Vec<u8>>,
-        pending_sealed: Option<Zeroizing<Vec<u8>>>,
-    }
-
-    let mut prepared_locks = Vec::new();
-    let mut cleaned_leftover_pens = Vec::new();
-    let mut already_locked_pens = Vec::new();
-
-    for &gid in target_gids {
-        let rec = store
-            .get_pen(&gid)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("pen {} not found", gid.to_hex()))?;
-        let info = vault.inspect_owner_state(gid)?;
-        info.verify_custody_consistency(&rec.pen_slug, rec.owner_vault_sealed)?;
-
-        match info.custody {
-            OwnerCustodyKind::PasswordSealed => {
-                if info.leftover_plaintext_with_sealed_vault || !rec.owner_vault_sealed {
-                    store.mutate_pen_with_locked_post_commit(
-                        &gid,
-                        None,
-                        |r| {
-                            r.owner_vault_sealed = true;
-                            Ok(())
-                        },
-                        |_, _| {
-                            let _ = vault.wipe_legacy_plaintext_active_owner_files(gid)?;
-                            let _ = vault.wipe_legacy_plaintext_pending_owner_files(gid)?;
-                            Ok(())
-                        },
-                    )?;
-                    if info.leftover_plaintext_with_sealed_vault {
-                        cleaned_leftover_pens.push(rec.pen_slug.clone());
-                    } else {
-                        already_locked_pens.push(rec.pen_slug.clone());
-                    }
-                } else {
-                    already_locked_pens.push(rec.pen_slug.clone());
-                }
-            }
-            OwnerCustodyKind::PlaintextFile => {
-                let pw = password.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "owner password is required to lock pen '{}'",
-                        sanitize_cli_display(&rec.pen_slug)
-                    )
-                })?;
-                validate_new_owner_password(pw)?;
-
-                let keys = vault
-                    .load_plaintext_active_owner_keys(gid)?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "plaintext owner key disappeared while locking pen '{}'",
-                            sanitize_cli_display(&rec.pen_slug)
-                        )
-                    })?;
-                // Pre-seal & verify round-trip in memory BEFORE acquiring `.state.lock`.
-                let active_sealed =
-                    seal_active_hgo1_bundle(gid, &keys.sk_owner, keys.owner_kem.as_ref(), pw)?;
-                let verified = unseal_active_hgo1_bundle(gid, &active_sealed, pw)?;
-                if verified.sk_owner.as_bytes() != keys.sk_owner.as_bytes() {
-                    bail!("internal error: HGO1 round-trip verification mismatch");
-                }
-
-                // If plaintext pending recovery keys also exist, seal them into pending-owner-vault too.
-                let pending_sk = load_pending_owner_secret_key_opt(vault, gid)?;
-                let pending_kem = load_pending_owner_kem_keypair_opt(vault, gid)?;
-                let pending_sealed = match (pending_sk, pending_kem) {
-                    (None, None) => None,
-                    (sk_opt, kem_opt) => {
-                        let epoch = sk_opt
-                            .as_ref()
-                            .map(|(e, _)| *e)
-                            .or_else(|| kem_opt.as_ref().map(|(e, _)| *e))
-                            .unwrap_or(rec.owner_epoch + 1);
-                        let sealed = seal_pending_hgo1_bundle(
-                            gid,
-                            epoch,
-                            sk_opt.as_ref().map(|(_, s)| s),
-                            kem_opt.as_ref().map(|(_, k)| k),
-                            pw,
-                        )?;
-                        let _ = unseal_pending_hgo1_bundle(gid, &sealed, pw)?;
-                        Some(sealed)
-                    }
-                };
-
-                prepared_locks.push(PreparedLock {
-                    gid,
-                    slug: rec.pen_slug.clone(),
-                    active_sealed,
-                    pending_sealed,
-                });
-            }
-            OwnerCustodyKind::Absent => {
-                bail!(
-                    "pen '{}' does not hold a local owner key on this device",
-                    sanitize_cli_display(&rec.pen_slug)
-                );
-            }
-        }
-    }
-
-    let mut sealed_pens = Vec::with_capacity(prepared_locks.len());
-    for item in prepared_locks {
-        let gid = item.gid;
-        let active_sealed = item.active_sealed;
-        let pending_sealed = item.pending_sealed;
-        store.mutate_pen_with_locked_post_commit(
-            &gid,
-            None,
-            |r| {
-                r.owner_vault_sealed = true;
-                Ok(())
-            },
-            |_, _| {
-                vault.write_sealed_active_owner_vault(gid, &active_sealed)?;
-                if let Some(ref pend) = pending_sealed {
-                    vault.write_sealed_pending_owner_vault(gid, pend)?;
-                }
-                let _ = vault.wipe_legacy_plaintext_owner_files(gid)?;
-                Ok(())
-            },
-        )?;
-        sealed_pens.push(item.slug);
-    }
-
-    Ok(KeyLockOutcome {
-        sealed_pens,
-        cleaned_leftover_pens,
-        already_locked_pens,
-    })
-}
-
-/// Summary returned by [`rotate_vault_passwords_with_passwords`].
-#[derive(Debug, Clone, Serialize)]
-pub struct KeyPasswdOutcome {
-    pub rotated_pens: Vec<String>,
-}
-
 pub(super) fn run_key_passwd(ctx: &CliContext, pen: Option<String>, all: bool) -> anyhow::Result<()> {
     if ctx.password_file.is_some() {
         bail!(
@@ -303,19 +131,12 @@ pub(super) fn run_key_passwd(ctx: &CliContext, pen: Option<String>, all: bool) -
     let vault = open_owner_vault(&ctx.state_dir)?;
 
     let target_gids: Vec<GroupId> = if all {
-        let mut pairs: Vec<(String, GroupId)> = Vec::new();
-        for rec in store.list_pens() {
-            let info = vault.inspect_owner_state(rec.group_id)?;
-            info.verify_custody_consistency(&rec.pen_slug, rec.owner_vault_sealed)?;
-            if info.custody == OwnerCustodyKind::PasswordSealed {
-                pairs.push((rec.pen_slug.clone(), rec.group_id));
-            }
-        }
-        pairs.sort();
-        if pairs.is_empty() {
+        let gids =
+            collect_owner_vault_gids(&store, &vault, |c| c == OwnerCustodyKind::PasswordSealed)?;
+        if gids.is_empty() {
             bail!("no password-sealed pens found; run 'hogman pen lock' first");
         }
-        pairs.into_iter().map(|(_, gid)| gid).collect()
+        gids
     } else {
         let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
         note_implicit_pen(ctx, &resolved);
@@ -351,153 +172,6 @@ pub(super) fn run_key_passwd(ctx: &CliContext, pen: Option<String>, all: bool) -
         }
     }
     Ok(())
-}
-
-struct UnlockedSealedTarget {
-    gid: GroupId,
-    slug: String,
-    active: UnlockedOwnerKeys,
-    pending: Option<crate::state::UnlockedPendingOwnerKeys>,
-}
-
-fn unlock_all_sealed_targets(
-    store: &ClientStore,
-    vault: &OwnerKeyVault,
-    target_gids: &[GroupId],
-    old_password: &str,
-) -> anyhow::Result<Vec<UnlockedSealedTarget>> {
-    let mut unlocked = Vec::with_capacity(target_gids.len());
-    for &gid in target_gids {
-        let rec = store
-            .get_pen(&gid)
-            .ok_or_else(|| anyhow::anyhow!("pen {} not found", gid.to_hex()))?;
-        let info = vault.inspect_owner_state(gid)?;
-        info.verify_custody_consistency(&rec.pen_slug, rec.owner_vault_sealed)?;
-        if info.custody != OwnerCustodyKind::PasswordSealed {
-            bail!(
-                "pen '{}' is not password-sealed",
-                sanitize_cli_display(&rec.pen_slug)
-            );
-        }
-        let active = vault
-            .unlock_active_vault(gid, old_password)
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "failed unlocking pen '{}' with current owner password ({err}); no pens were modified",
-                    sanitize_cli_display(&rec.pen_slug)
-                )
-            })?
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "sealed owner vault missing for pen '{}'",
-                    sanitize_cli_display(&rec.pen_slug)
-                )
-            })?;
-        let pending = if info.sealed_pending_vault {
-            Some(
-                vault
-                    .unlock_pending_vault(gid, old_password)
-                    .map_err(|err| {
-                        anyhow::anyhow!(
-                            "failed unlocking staged pending owner vault for pen '{}' with current owner password ({err}); run 'hogman status --sync --pen {}' first",
-                            sanitize_cli_display(&rec.pen_slug),
-                            sanitize_cli_display(&rec.pen_slug),
-                        )
-                    })?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "pending owner vault vanished for pen '{}'",
-                            sanitize_cli_display(&rec.pen_slug)
-                        )
-                    })?,
-            )
-        } else {
-            None
-        };
-        unlocked.push(UnlockedSealedTarget {
-            gid,
-            slug: rec.pen_slug.clone(),
-            active,
-            pending,
-        });
-    }
-    Ok(unlocked)
-}
-
-fn commit_rotated_vault_passwords(
-    store: &mut ClientStore,
-    vault: &OwnerKeyVault,
-    targets: Vec<UnlockedSealedTarget>,
-    new_password: &str,
-) -> anyhow::Result<KeyPasswdOutcome> {
-    validate_new_owner_password(new_password)?;
-
-    // Pre-seal ALL rotated bundles (fresh salt + fresh nonce) and round-trip verify BEFORE
-    // touching disk or acquiring `.state.lock`.
-    let mut resealed = Vec::with_capacity(targets.len());
-    for target in targets {
-        let active_sealed = seal_active_hgo1_bundle(
-            target.gid,
-            &target.active.sk_owner,
-            target.active.owner_kem.as_ref(),
-            new_password,
-        )?;
-        let verified = unseal_active_hgo1_bundle(target.gid, &active_sealed, new_password)?;
-        if verified.sk_owner.as_bytes() != target.active.sk_owner.as_bytes() {
-            bail!("internal error: rotated HGO1 round-trip verification mismatch");
-        }
-        let pending_sealed = match target.pending {
-            Some(ref pend) => {
-                let ps = seal_pending_hgo1_bundle(
-                    target.gid,
-                    pend.target_epoch,
-                    pend.pending_sk_owner.as_ref(),
-                    pend.pending_owner_kem.as_ref(),
-                    new_password,
-                )?;
-                let _ = unseal_pending_hgo1_bundle(target.gid, &ps, new_password)?;
-                Some(ps)
-            }
-            None => None,
-        };
-        resealed.push((target.gid, target.slug, active_sealed, pending_sealed));
-    }
-
-    let mut rotated_pens = Vec::with_capacity(resealed.len());
-    for (gid, slug, active_sealed, pending_sealed) in resealed {
-        store.mutate_pen_with_locked_post_commit(
-            &gid,
-            None,
-            |r| {
-                r.owner_vault_sealed = true;
-                Ok(())
-            },
-            |_, _| {
-                vault.write_sealed_active_owner_vault(gid, &active_sealed)?;
-                if let Some(ref ps) = pending_sealed {
-                    vault.write_sealed_pending_owner_vault(gid, ps)?;
-                }
-                let _ = vault.wipe_legacy_plaintext_owner_files(gid)?;
-                Ok(())
-            },
-        )?;
-        rotated_pens.push(slug);
-    }
-
-    Ok(KeyPasswdOutcome { rotated_pens })
-}
-
-/// Core testable implementation of `hogman key passwd` (all-or-nothing pre-verification).
-#[cfg(test)]
-pub(crate) fn rotate_vault_passwords_with_passwords(
-    store: &mut ClientStore,
-    vault: &OwnerKeyVault,
-    target_gids: &[GroupId],
-    old_password: &str,
-    new_password: &str,
-) -> anyhow::Result<KeyPasswdOutcome> {
-    let unlocked = unlock_all_sealed_targets(store, vault, target_gids, old_password)?;
-    commit_rotated_vault_passwords(store, vault, unlocked, new_password)
 }
 
 pub(super) fn run_key_unlock_to_file(
@@ -545,51 +219,6 @@ pub(super) fn run_key_unlock_to_file(
             sanitize_cli_display(&rec.pen_slug)
         );
     }
-    Ok(())
-}
-
-/// Core testable implementation of `hogman key unlock-to-file`.
-pub(crate) fn unlock_pen_to_plaintext_file_with_password(
-    store: &mut ClientStore,
-    vault: &OwnerKeyVault,
-    group_id: GroupId,
-    password: &str,
-) -> anyhow::Result<()> {
-    let rec = store
-        .get_pen(&group_id)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("pen {} not found", group_id.to_hex()))?;
-    let safe_slug = sanitize_cli_display(&rec.pen_slug);
-    let info = vault.inspect_owner_state(group_id)?;
-    info.verify_custody_consistency(&rec.pen_slug, rec.owner_vault_sealed)?;
-    if info.custody != OwnerCustodyKind::PasswordSealed {
-        bail!(
-            "pen '{safe_slug}' is not password-sealed (custody: {})",
-            info.custody.as_str()
-        );
-    }
-    if info.sealed_pending_vault {
-        bail!(
-            "pen '{safe_slug}' has a staged pending owner vault; run 'hogman status --sync --pen {safe_slug}' to finalize it before unlocking to plaintext"
-        );
-    }
-    let unlocked = vault
-        .unlock_active_vault(group_id, password)?
-        .ok_or_else(|| anyhow::anyhow!("sealed owner vault missing for pen '{safe_slug}'"))?;
-
-    store.mutate_pen_with_locked_post_commit(
-        &group_id,
-        None,
-        |r| {
-            r.owner_vault_sealed = false;
-            Ok(())
-        },
-        |_, _| {
-            vault.write_plaintext_active_owner_keys(group_id, &unlocked)?;
-            vault.delete_sealed_active_owner_vault(group_id)?;
-            Ok(())
-        },
-    )?;
     Ok(())
 }
 

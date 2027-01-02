@@ -1,8 +1,23 @@
 # Hogman
 
-Private HTTPS web apps, static folders, TCP/UDP port tunnels, encrypted PO Box messaging, and direct-only peer-to-peer file transfers over direct-first post-quantum QUIC (`iroh` + `aws-lc-rs`), with real single-SAN browser certificates, no VPN client, and a payload-blind registry.
+**One private space where every computer already knows who's talking.**
 
-See [docs/architecture.md](docs/architecture.md) for the architecture specification, threat model, and formal verification invariants, [docs/developer-api.md](docs/developer-api.md) for building peer-authenticated services and apps on Hogman, and [docs/compute-recipes.md](docs/compute-recipes.md) for declarative `hogman.toml` recipes.
+Hogman is an open-source, invite-only peer-to-peer network written in Rust. Your computers, your friends, and your AI agents join a private **pen** where machines talk straight to each other over end-to-end encrypted QUIC (`iroh` + post-quantum `aws-lc-rs`) — invisible to everyone outside it, with cryptographic key identity built in.
+
+**[Website & Docs](https://hogman.network)** · **[Compare vs. Tailscale / Cloudflare Tunnel](https://hogman.network/docs/compare.html)** · **[Architecture & Threat Model](docs/architecture.md)** · **[Developer API](docs/developer-api.md)** · **[`hogman.toml` Recipes](docs/compute-recipes.md)**
+
+## What you can do with it
+
+- **Open home web apps in your browser:** Reach Proxmox, Home Assistant, Jellyfin, Open WebUI, or static folders on private `https://<app>--<pen>.p.hogpen.network` addresses with real TLS certificates, right alongside your existing OS VPN (Mullvad, corporate VPN, Tailscale).
+- **Connect and message AI agents & local models:** Give coding agents and cloud workers direct access to local Ollama, MCP servers, or internal APIs, and let them send encrypted direct messages, live JSON streams, and wakes — each with its own verified key identity and one-command revocation.
+- **Host private game servers & TCP/UDP tunnels:** Share Minecraft, Valheim, Factorio, SSH, or Unix sockets directly peer-to-peer with per-member allowlists (`hogman listen` / `hogman connect`).
+- **Send huge files straight to `@name`:** Resumable, BLAKE3-verified, direct-only peer-to-peer file and folder transfers (`hogman send @bob ./folder`).
+
+## Why Hogman
+
+- **Runs beside your existing VPN:** Operates in user space without touching your OS routing table — your work VPN or Mullvad stays active.
+- **Cryptographic identity built in:** Every member and device has its own locally generated keypair you approve once. Hosted apps can trust verified `X-Hogman-*` identity headers automatically.
+- **Direct-first & content-blind:** Machines connect straight peer-to-peer whenever NAT allows, falling back to an end-to-end encrypted relay when needed. Free for up to 16 devices; all client and host code is `AGPL-3.0`.
 
 ## Install
 

@@ -11,6 +11,8 @@ match_forbidden_client_crate() {
     -e hogman-client-core \
     -e hogman-owner-keys \
     -e hogman-client-ops \
+    -e hogman-desktop-platform \
+    -e hogman-host-ops \
     -e hogman-api-server \
     -e hogman-daemon \
     -e hogman-tui \
@@ -18,11 +20,13 @@ match_forbidden_client_crate() {
     -e hogman-test-support
 }
 
-# Negative self-test: ensure the matcher actually fires on a synthetic violation.
-if ! printf 'hogman-cli v0.0.0\n' | match_forbidden_client_crate >/dev/null; then
-  echo "S1 check self-test failed: forbidden-crate matcher did not match synthetic hogman-cli" >&2
-  exit 1
-fi
+# Negative self-test: ensure the matcher actually fires on synthetic violations.
+for synthetic_crate in hogman-cli hogman-desktop-platform hogman-host-ops; do
+  if ! printf '%s v0.0.0\n' "$synthetic_crate" | match_forbidden_client_crate >/dev/null; then
+    echo "S1 check self-test failed: forbidden-crate matcher did not match synthetic ${synthetic_crate}" >&2
+    exit 1
+  fi
+done
 
 cargo test -p hogman-hostd --test embedded_hostd_tests --locked s1_crate_boundary
 tree_out="$(cargo tree -p hogman-hostd --locked --edges normal,build --prefix none -f "{p}")"

@@ -32,6 +32,7 @@ jobs:
     outputs:
       code: ${{ steps.classify.outputs.code }}
       run_rust: ${{ steps.classify.outputs.run_rust }}
+      run_ios_check: ${{ steps.classify.outputs.run_ios_check }}
       run_ext: ${{ steps.classify.outputs.run_ext }}
       run_quint: ${{ steps.classify.outputs.run_quint }}
     steps:
@@ -59,6 +60,7 @@ jobs:
           set -euo pipefail
           code=true
           run_rust=true
+          run_ios_check=true
           run_ext=true
           run_quint=true
           # Fail closed: on non-PR events or if the branch diff is empty/unavailable,
@@ -68,13 +70,19 @@ jobs:
               code=false
             fi
             run_rust=false
+            run_ios_check=false
             run_ext=false
             run_quint=false
             while IFS= read -r f; do
               [ -n "$f" ] || continue
               case "$f" in
-                Cargo.toml|Cargo.lock|rust-toolchain.toml|deny.toml|crates/*|.github/workflows/ci.yml)
+                Cargo.toml|Cargo.lock|rust-toolchain.toml|deny.toml|crates/*|deploy/affected-crates.py|deploy/check-s1-boundary.sh|deploy/check-mobile-boundaries.sh|.github/workflows/ci.yml)
                   run_rust=true
+                  ;;
+              esac
+              case "$f" in
+                Cargo.toml|Cargo.lock|rust-toolchain.toml|deny.toml|crates/hogman-dag/*|crates/hogman-net/*|crates/hogman-owner-keys/*|crates/hogman-client-core/*|crates/hogman-client-ops/*|deploy/check-mobile-boundaries.sh|.github/workflows/ci.yml)
+                  run_ios_check=true
                   ;;
               esac
               case "$f" in
@@ -94,10 +102,11 @@ jobs:
           {
             echo "code=$code"
             echo "run_rust=$run_rust"
+            echo "run_ios_check=$run_ios_check"
             echo "run_ext=$run_ext"
             echo "run_quint=$run_quint"
           } >> "$GITHUB_OUTPUT"
-          echo "CI gates: code=$code run_rust=$run_rust run_ext=$run_ext run_quint=$run_quint"
+          echo "CI gates: code=$code run_rust=$run_rust run_ios_check=$run_ios_check run_ext=$run_ext run_quint=$run_quint"
 
   quick-checks:
     name: quick checks (browser-ext, changelog, workflows)
@@ -178,11 +187,12 @@ jobs:
           key: rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
             rust-v2-${{ runner.os }}-${{ runner.arch }}-
-      - name: Enforce S1 crate boundary and RT-12a dev-client feature isolation
+      - name: Enforce S1, mobile core boundaries, and RT-12a dev-client feature isolation
         run: |
           set -euo pipefail
           python3 -I deploy/affected-crates.py --check-dev-client-isolation
           ./deploy/check-s1-boundary.sh
+          ./deploy/check-mobile-boundaries.sh
       - name: Select Rust crate scope (fail-closed; always --workspace on main/schedule/dispatch)
         id: scope
         env:
@@ -257,7 +267,7 @@ jobs:
           key: rust-win-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
             rust-win-v2-${{ runner.os }}-${{ runner.arch }}-
-      - name: Test Windows crate libraries (win-proc, client-core, owner-keys, client-ops, api-server, daemon, tui, send, hostd, net)
+      - name: Test Windows crate libraries (win-proc, client-core, desktop-platform, owner-keys, client-ops, host-ops, api-server, daemon, tui, send, hostd, net)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -265,9 +275,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p hogman-client-core --lib --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p hogman-desktop-platform --lib --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p hogman-owner-keys --lib --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p hogman-client-ops --lib --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p hogman-host-ops --lib --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p hogman-api-server --lib --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -285,14 +299,68 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo test -p hogman-cli --lib --locked -- config::tests:: service::windows_acl::tests::
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          function Invoke-CargoTestNonZero {
+            param(
+              [Parameter(Mandatory = $true)][string]$Label,
+              [Parameter(Mandatory = $true)][scriptblock]$Command
+            )
+            Write-Host "==> $Label"
+            $lines = & $Command
+            $exitCode = $LASTEXITCODE
+            $lines | ForEach-Object { Write-Host $_ }
+            if ($exitCode -ne 0) { throw "$Label failed with exit code $exitCode" }
+            $joined = ($lines -join "`n")
+            if ($joined -notmatch 'test result: ok\. (\d+) passed;') {
+              throw "$Label did not emit a cargo test summary line"
+            }
+            $passed = [int]$Matches[1]
+            if ($passed -lt 1) {
+              throw "$Label matched 0 tests (fail-closed against moved/renamed filter)"
+            }
+            Write-Host "OK: $Label ($passed passed)"
+          }
+          Invoke-CargoTestNonZero "pwsh hogman-client-core config::tests::" {
+            cargo test -p hogman-client-core --lib --locked -- config::tests::
+          }
+          Invoke-CargoTestNonZero "pwsh hogman-client-core state::tests::live_windows_owner_only_dacl_roundtrip" {
+            cargo test -p hogman-client-core --lib --locked -- state::tests::live_windows_owner_only_dacl_roundtrip
+          }
+          Invoke-CargoTestNonZero "pwsh hogman-desktop-platform windows_acl::tests::" {
+            cargo test -p hogman-desktop-platform --lib --locked -- windows_acl::tests::
+          }
       - name: Test Windows config and ACL checks (cmd)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cmd.exe /c "set PSModulePath=&& cargo test -p hogman-cli --lib --locked -- config::tests:: service::windows_acl::tests::"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          function Invoke-CargoTestNonZero {
+            param(
+              [Parameter(Mandatory = $true)][string]$Label,
+              [Parameter(Mandatory = $true)][scriptblock]$Command
+            )
+            Write-Host "==> $Label"
+            $lines = & $Command
+            $exitCode = $LASTEXITCODE
+            $lines | ForEach-Object { Write-Host $_ }
+            if ($exitCode -ne 0) { throw "$Label failed with exit code $exitCode" }
+            $joined = ($lines -join "`n")
+            if ($joined -notmatch 'test result: ok\. (\d+) passed;') {
+              throw "$Label did not emit a cargo test summary line"
+            }
+            $passed = [int]$Matches[1]
+            if ($passed -lt 1) {
+              throw "$Label matched 0 tests (fail-closed against moved/renamed filter)"
+            }
+            Write-Host "OK: $Label ($passed passed)"
+          }
+          Invoke-CargoTestNonZero "cmd hogman-client-core config::tests::" {
+            cmd.exe /c "set PSModulePath=&& cargo test -p hogman-client-core --lib --locked -- config::tests::"
+          }
+          Invoke-CargoTestNonZero "cmd hogman-client-core state::tests::live_windows_owner_only_dacl_roundtrip" {
+            cmd.exe /c "set PSModulePath=&& cargo test -p hogman-client-core --lib --locked -- state::tests::live_windows_owner_only_dacl_roundtrip"
+          }
+          Invoke-CargoTestNonZero "cmd hogman-desktop-platform windows_acl::tests::" {
+            cmd.exe /c "set PSModulePath=&& cargo test -p hogman-desktop-platform --lib --locked -- windows_acl::tests::"
+          }
       - name: Build and smoke-test hogman.exe on Windows
         shell: pwsh
         run: |
@@ -310,6 +378,43 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $hogman --state-dir $stateDir doctor
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  ios-check:
+    name: ios check (mobile-clean core crates)
+    needs: changes
+    if: ${{ success() && needs.changes.result == 'success' && needs.changes.outputs.run_ios_check != 'false' }}
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install aarch64-apple-ios Rust target
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustup target add aarch64-apple-ios
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: rust-ios-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            rust-ios-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Check mobile-clean core crates for aarch64-apple-ios
+        run: |
+          set -euo pipefail
+          cargo check \
+            -p hogman-dag \
+            -p hogman-net \
+            -p hogman-owner-keys \
+            -p hogman-client-core \
+            -p hogman-client-ops \
+            --target aarch64-apple-ios \
+            --locked
 
   quint:
     name: formal quint (Gate 5)
@@ -341,7 +446,7 @@ jobs:
   # - Ready code PRs and scheduled/manual runs verify every enabled job succeeded.
   ci:
     name: ci (v2 gate)
-    needs: [changes, quick-checks, rust, windows-smoke, quint]
+    needs: [changes, quick-checks, rust, windows-smoke, ios-check, quint]
     if: ${{ always() && !cancelled() && ((github.event_name == 'pull_request' && github.event.pull_request.draft == true) || needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -353,8 +458,10 @@ jobs:
           QUICK: ${{ needs.quick-checks.result }}
           RUST: ${{ needs.rust.result }}
           WINDOWS_SMOKE: ${{ needs.windows-smoke.result }}
+          IOS_CHECK: ${{ needs.ios-check.result }}
           QUINT: ${{ needs.quint.result }}
           RUN_RUST: ${{ needs.changes.outputs.run_rust }}
+          RUN_IOS_CHECK: ${{ needs.changes.outputs.run_ios_check }}
           RUN_QUINT: ${{ needs.changes.outputs.run_quint }}
         run: |
           set -euo pipefail
@@ -362,7 +469,7 @@ jobs:
             echo "draft: CI not run (mark PR ready for review to run required checks)" >&2
             exit 1
           fi
-          echo "changes=$CHANGES quick-checks=$QUICK rust=$RUST(run=$RUN_RUST) windows-smoke=$WINDOWS_SMOKE(run=$RUN_RUST) quint=$QUINT(run=$RUN_QUINT)"
+          echo "changes=$CHANGES quick-checks=$QUICK rust=$RUST(run=$RUN_RUST) windows-smoke=$WINDOWS_SMOKE(run=$RUN_RUST) ios-check=$IOS_CHECK(run=$RUN_IOS_CHECK) quint=$QUINT(run=$RUN_QUINT)"
           [ "$CHANGES" = "success" ] || { echo "changes job did not succeed ($CHANGES)" >&2; exit 1; }
           [ "$QUICK" = "success" ] || { echo "quick-checks job did not succeed ($QUICK)" >&2; exit 1; }
           check_gated() {
@@ -375,4 +482,5 @@ jobs:
           }
           check_gated "rust" "$RUN_RUST" "$RUST"
           check_gated "windows-smoke" "$RUN_RUST" "$WINDOWS_SMOKE"
+          check_gated "ios-check" "$RUN_IOS_CHECK" "$IOS_CHECK"
           check_gated "quint" "$RUN_QUINT" "$QUINT"

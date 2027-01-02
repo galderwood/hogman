@@ -366,7 +366,7 @@ pub async fn sync_pen_once_with_state(
 /// - Never wipes `GMK` or quarantines on an unsigned HTTP 403 (zero cloud kill-switch)
 /// - Unwraps the device's `~1.15 KB` hybrid PQ `WrappedGmk`
 /// - Fetches, verifies, decrypts, and rollback-pins `GET /v2/pens/{group_id}/directory`.
-pub async fn sync_pen_once(
+pub async fn sync_pen_once_core(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
     owner: &dyn OwnerKeyVaultStore,

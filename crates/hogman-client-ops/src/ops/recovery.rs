@@ -1972,14 +1972,14 @@ pub async fn plan_blank_machine_recovery(
 
 /// Executes a previously previewed [`RecoverRotateOwnerPlan`] with default options
 /// (no confirmed surviving hosts, no blank-machine enroll, plaintext owner custody).
-pub async fn execute_recover_rotate_owner(
+pub async fn execute_recover_rotate_owner_core(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
     owner: &dyn OwnerKeyVaultStore,
     phrase: &RecoveryPhrase,
     plan: RecoverRotateOwnerPlan,
 ) -> anyhow::Result<RecoverRotateOwnerOutcome> {
-    execute_recover_rotate_owner_with_options(
+    execute_recover_rotate_owner_with_options_no_republish(
         store,
         hot,
         owner,
@@ -2032,7 +2032,7 @@ pub async fn execute_recover_rotate_owner_with_options_core(
 /// preservation, optional blank-machine `AddDevice` enrollment, optional password-sealed
 /// `HGO1` owner vault, and crash-resumable staged continuation state (mobile-clean, without
 /// desktop local host-share republish; desktop callers use `hogman_host_ops`).
-pub async fn execute_recover_rotate_owner_with_options(
+pub async fn execute_recover_rotate_owner_with_options_no_republish(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
     owner: &dyn OwnerKeyVaultStore,
@@ -2122,7 +2122,7 @@ pub async fn resume_staged_recovery_core(
 
 /// Explicitly resumes an interrupted staged recovery from `<state_dir>/pending/<group_id>-recover.json`
 /// after `RotateOwner` (seq `N`) already landed on the registry (`D-134`).
-pub async fn resume_staged_recovery(
+pub async fn resume_staged_recovery_no_republish(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
     owner: &dyn OwnerKeyVaultStore,
@@ -3339,7 +3339,7 @@ async fn finish_post_rotation_steps_core(
 /// Plans and executes a full forward-only `RotateOwner` recovery transition for `pen_slug` using
 /// the offline 24-word [`RecoveryPhrase`] (`D-106`, `D-134`).
 #[allow(clippy::too_many_arguments)]
-pub async fn recover_rotate_owner(
+pub async fn recover_rotate_owner_core(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
     owner: &dyn OwnerKeyVaultStore,
@@ -3361,7 +3361,10 @@ pub async fn recover_rotate_owner(
             allow_insecure_http,
         ))
         .await?;
-        Box::pin(execute_recover_rotate_owner(store, hot, owner, phrase, plan)).await
+        Box::pin(execute_recover_rotate_owner_core(
+            store, hot, owner, phrase, plan,
+        ))
+        .await
     })
     .await
 }

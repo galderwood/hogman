@@ -25,8 +25,13 @@ pub fn current_uid() -> std::result::Result<u32, String> {
     }
 }
 
+/// On Windows, applies a protected private DACL on `path` granting Full Control strictly to
+/// `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`
+/// (with `(OI)(CI)` inheritance flags on directories and none on files) via handle-based Win32
+/// Security APIs in `hogman-win-proc`, preserving `#![forbid(unsafe_code)]`
+/// (`#4651` #1, `N6`, `PERF-WIN-001`).
 #[cfg(windows)]
-fn apply_windows_owner_only_dacl(path: &Path) -> anyhow::Result<()> {
+pub fn apply_windows_owner_only_dacl(path: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
 
     let clean = hogman_win_proc::sddl::strip_windows_verbatim_prefix(path);
@@ -38,16 +43,23 @@ fn apply_windows_owner_only_dacl(path: &Path) -> anyhow::Result<()> {
     })
 }
 
+/// On Windows, applies a protected private DACL directly onto an already-open [`std::fs::File`]
+/// handle (opened with [`hogman_win_proc::PRIVATE_NEW_FILE_ACCESS_MODE`]), granting Full Control
+/// strictly to `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators
+/// (S-1-5-32-544)}` with zero path re-open, zero TOCTOU, and zero `MAX_PATH` sensitivity
+/// (`#6088`).
 #[cfg(windows)]
-fn apply_windows_owner_only_dacl_file(file: &std::fs::File) -> anyhow::Result<()> {
+pub fn apply_windows_owner_only_dacl_file(file: &std::fs::File) -> anyhow::Result<()> {
     use anyhow::Context;
 
     hogman_win_proc::apply_owner_only_dacl_on_file(file)
         .context("failed applying owner-only Windows DACL on open file handle")
 }
 
+/// On Windows, reads the cached current user SID and handle-based SDDL for `target` via
+/// `hogman-win-proc` (rejecting reparse points) and enforces owner-only DACL security invariants.
 #[cfg(windows)]
-pub(super) fn verify_windows_owner_only_dacl(target: &Path) -> anyhow::Result<()> {
+pub fn verify_windows_owner_only_dacl(target: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
 
     let clean_target = hogman_win_proc::sddl::strip_windows_verbatim_prefix(target);
@@ -75,8 +87,10 @@ pub(super) fn verify_windows_owner_only_dacl(target: &Path) -> anyhow::Result<()
     })
 }
 
+/// On Windows, reads the cached current user SID and handle-based SDDL for `target` via
+/// `hogman-win-proc` (rejecting reparse points) and enforces owner SID checks for private files.
 #[cfg(windows)]
-fn verify_windows_private_owner(target: &Path) -> anyhow::Result<()> {
+pub fn verify_windows_private_owner(target: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
 
     let clean_target = hogman_win_proc::sddl::strip_windows_verbatim_prefix(target);

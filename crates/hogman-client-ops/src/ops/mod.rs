@@ -74,21 +74,22 @@ pub use pen_lifecycle::ensure_not_pen_owner_for_leave;
 pub use server::device_name_matches_query;
 pub use pen_lifecycle::{
     ActiveSubscriptionBlocked, CancelDeleteOutcome, LeavePenOutcome, PenDeleteOutcome,
-    PenDeleteSummary, execute_leave_pen, execute_pen_cancel_delete, execute_pen_delete,
+    PenDeleteSummary, execute_leave_pen_core, execute_pen_cancel_delete, execute_pen_delete,
     inspect_pen_for_delete,
 };
-pub use pen_wipe::{LocalPenWipeReport, wipe_pen_local_state};
+pub use pen_wipe::{LocalPenWipeReport, wipe_pen_local_state_core};
 #[cfg(test)]
 pub use recovery::execute_recover_rotate_owner_phase1_only;
 pub use recovery::{
     BlankMachineEnrollConfig, RecoverRotateOwnerOutcome, RecoverRotateOwnerPlan,
     RecoveryDeviceRiskFlag, RecoveryDeviceSummary, RecoveryExecuteOptions,
     RecoveryPostRepublishContext, RecoveryRevocationPolicy, ReissuedHostGrant, StagedRecoveryState,
-    clear_staged_recovery, execute_recover_rotate_owner, execute_recover_rotate_owner_with_options,
-    execute_recover_rotate_owner_with_options_core, load_staged_recovery,
+    clear_staged_recovery, execute_recover_rotate_owner_core,
+    execute_recover_rotate_owner_with_options_core,
+    execute_recover_rotate_owner_with_options_no_republish, load_staged_recovery,
     mint_freshness_attestation_for_state, plan_blank_machine_recovery, plan_recover_rotate_owner,
-    plan_recover_rotate_owner_with_options, recover_rotate_owner, resume_staged_recovery,
-    resume_staged_recovery_core, sign_rotate_owner_cutover_artifacts,
+    plan_recover_rotate_owner_with_options, recover_rotate_owner_core, resume_staged_recovery_core,
+    resume_staged_recovery_no_republish, sign_rotate_owner_cutover_artifacts,
     sign_rotate_recovery_freshness,
 };
 pub use resolve::{
@@ -117,7 +118,7 @@ pub use sync::{
     load_or_unwrap_verified_pen_gmk, log_sync_pending_notices_warn,
     map_canonical_cbor_upgrade_error, prepare_pen_sync, prepare_pen_sync_with_cache,
     sync_authority_state_from_registry, sync_authority_state_from_registry_with_local,
-    sync_owner_log_or_local, sync_pen_once, sync_pen_once_with_state,
+    sync_owner_log_or_local, sync_pen_once_core, sync_pen_once_with_state,
 };
 
 pub use hogman_client_core::{canonical_relay_url_str, unix_now_secs};

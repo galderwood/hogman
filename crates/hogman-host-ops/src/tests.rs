@@ -2155,3 +2155,60 @@ async fn d134_surgical_zero_downtime_reissues_confirmed_hosts_strips_unconfirmed
 
     fx.shutdown().await;
 }
+
+#[test]
+fn should_auto_republish_host_shares_after_sync_enforces_every_guard() {
+    let base = hogman_client_ops::ops::SyncPenOutcome {
+        group_id: GroupId::from_bytes([0x11; 32]),
+        pen_slug: "guardpen".to_owned(),
+        head_seq: 1,
+        owner_epoch: 1,
+        gmk_epoch: 1,
+        directory_seq: 1,
+        device_pubkey: Ed25519SecretKey::generate().unwrap().public_key(),
+        wrapped_gmk_bytes: 1152,
+        gmk_unwrap_ok: true,
+        revoked: false,
+        frozen: false,
+        pending_delete: false,
+        layer0_revocation_confirmed: false,
+        registry_access_denied: false,
+        allowed_relay_urls: Vec::new(),
+        new_member_devices: Vec::new(),
+        hosting_enabled_notice: false,
+        pending_notices: Vec::new(),
+        self_revokes_since_gmk_rotation: 0,
+        directory: None,
+    };
+    assert!(crate::should_auto_republish_host_shares_after_sync(&base));
+
+    let mut revoked = base.clone();
+    revoked.revoked = true;
+    assert!(!crate::should_auto_republish_host_shares_after_sync(
+        &revoked
+    ));
+
+    let mut frozen = base.clone();
+    frozen.frozen = true;
+    assert!(!crate::should_auto_republish_host_shares_after_sync(
+        &frozen
+    ));
+
+    let mut pending_delete = base.clone();
+    pending_delete.pending_delete = true;
+    assert!(!crate::should_auto_republish_host_shares_after_sync(
+        &pending_delete
+    ));
+
+    let mut access_denied = base.clone();
+    access_denied.registry_access_denied = true;
+    assert!(!crate::should_auto_republish_host_shares_after_sync(
+        &access_denied
+    ));
+
+    let mut no_gmk = base;
+    no_gmk.gmk_unwrap_ok = false;
+    assert!(!crate::should_auto_republish_host_shares_after_sync(
+        &no_gmk
+    ));
+}

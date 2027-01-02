@@ -2362,3 +2362,64 @@ fn macos_4401_homebrew_hint_single_quotes_spaces_and_apostrophes() {
     let _ = std::fs::set_permissions(&spaced_parent, std::fs::Permissions::from_mode(0o700));
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn maybe_uninstall_daemon_service_after_wipe_guards_remaining_pens_default_dir_and_no_service() {
+    let tmp = make_temp_dir("wipe-uninstall-guards");
+    let home = tmp.join("home");
+    let state_dir = tmp.join("state");
+    let agents_dir = home.join("Library").join("LaunchAgents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let env = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(home.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: state_dir.clone(),
+        service_dir_override: Some(agents_dir.clone()),
+        uid: Some(501),
+        sudo_uid: None,
+        windows_user_sid: None,
+        hogman_bin: None,
+    };
+
+    // Plant a synthetic daemon launchd plist so an actual uninstall removes it and returns true.
+    let plist_path = agents_dir.join(format!("{}.plist", launchd_label(ServiceKind::Daemon)));
+    std::fs::write(&plist_path, "<plist/>").unwrap();
+
+    // 1. remaining_pens > 0 -> must NOT uninstall.
+    let runner1 = MockRunner::with_outputs(vec![]);
+    assert!(!maybe_uninstall_daemon_service_after_wipe_with(
+        &env, &runner1, 1, true, false
+    ));
+    assert!(runner1.recorded_calls().is_empty());
+    assert!(plist_path.exists());
+
+    // 2. !using_default_state_dir -> must NOT uninstall.
+    let runner2 = MockRunner::with_outputs(vec![]);
+    assert!(!maybe_uninstall_daemon_service_after_wipe_with(
+        &env, &runner2, 0, false, false
+    ));
+    assert!(runner2.recorded_calls().is_empty());
+    assert!(plist_path.exists());
+
+    // 3. HOGMAN_NO_SERVICE truthy -> must NOT uninstall.
+    let runner3 = MockRunner::with_outputs(vec![]);
+    assert!(!maybe_uninstall_daemon_service_after_wipe_with(
+        &env, &runner3, 0, true, true
+    ));
+    assert!(runner3.recorded_calls().is_empty());
+    assert!(plist_path.exists());
+
+    // 4. All guards satisfied (remaining_pens == 0, default state dir, no_service == false) ->
+    //    uninstalls the daemon service and removes the plist.
+    let runner4 = MockRunner::with_outputs(vec![MockRunner::ok("")]);
+    assert!(maybe_uninstall_daemon_service_after_wipe_with(
+        &env, &runner4, 0, true, false
+    ));
+    assert!(!runner4.recorded_calls().is_empty());
+    assert!(!plist_path.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

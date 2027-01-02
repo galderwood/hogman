@@ -24,6 +24,11 @@ pub use fs_security::{
     PrivateFileStamp, read_private_file_bounded_readonly_with_stamp, unix_o_directory,
     unix_o_nofollow, unix_o_nonblock,
 };
+#[cfg(windows)]
+pub use fs_security::{
+    apply_windows_owner_only_dacl, apply_windows_owner_only_dacl_file,
+    verify_windows_owner_only_dacl, verify_windows_private_owner,
+};
 pub use fs_security::{
     VerifiedPrivateDir, acquire_state_lock_exclusive, acquire_state_lock_shared,
     atomic_write_private, atomic_write_private_strict_in_dir, atomic_write_private_user_path,

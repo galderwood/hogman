@@ -168,6 +168,16 @@ pub async fn remove_share_for_pen(
     .await
 }
 
+/// Returns `true` iff a completed pen sync outcome is eligible for immediate desktop
+/// `shares.json`/`streams.json` auto-republish.
+pub(crate) fn should_auto_republish_host_shares_after_sync(outcome: &SyncPenOutcome) -> bool {
+    !outcome.revoked
+        && !outcome.frozen
+        && !outcome.pending_delete
+        && !outcome.registry_access_denied
+        && outcome.gmk_unwrap_ok
+}
+
 /// Desktop wrapper around [`hogman_client_ops::ops::sync_pen_once_with_state`] that also performs
 /// synchronous immediate auto-republish of local `shares.json`/`streams.json` when this active
 /// host's current `GMK` epoch has unpublished local host shares (`#6481`, `#6485`).
@@ -191,11 +201,7 @@ pub async fn sync_pen_once(
     )
     .await?;
     if let Some(state) = state_opt
-        && !outcome.revoked
-        && !outcome.frozen
-        && !outcome.pending_delete
-        && !outcome.registry_access_denied
-        && outcome.gmk_unwrap_ok
+        && should_auto_republish_host_shares_after_sync(&outcome)
     {
         // Synchronous immediate republish (zero jitter) when this active host holds
         // unpublished local `shares.json`/`streams.json` for `state.gmk_epoch()` (`#6481`, `#6485`).
@@ -383,7 +389,7 @@ pub fn wipe_pen_local_state(
 ) -> anyhow::Result<LocalPenWipeReport> {
     let state_dir = store.root_dir().to_path_buf();
     let had_pen = store.get_pen(&rec.group_id).is_some();
-    match hogman_client_ops::ops::wipe_pen_local_state(
+    match hogman_client_ops::ops::wipe_pen_local_state_core(
         store,
         hot,
         owner,
@@ -425,7 +431,7 @@ pub async fn execute_leave_pen(
 ) -> anyhow::Result<LeavePenOutcome> {
     let state_dir = store.root_dir().to_path_buf();
     let target_gid = resolve_pen(store, pen_arg).ok().map(|r| r.group_id);
-    match hogman_client_ops::ops::execute_leave_pen(
+    match hogman_client_ops::ops::execute_leave_pen_core(
         store,
         hot,
         owner,

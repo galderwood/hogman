@@ -649,7 +649,7 @@ async fn b_l2_load_or_hydrate_directory_fails_closed_on_404_and_filters_revoked_
 
 #[tokio::test]
 async fn l4_rogue_registry_cannot_override_owner_signed_relay_urls_or_inject_pinned_hint() {
-    use super::{publish_directory, sync_pen_once};
+    use super::{publish_directory, sync_pen_once_core};
 
     let work = TempDirGuard::new("l4-rogue-relay");
     // Rogue registry advertises an attacker-controlled relay URL in unsigned metadata!
@@ -697,7 +697,7 @@ async fn l4_rogue_registry_cannot_override_owner_signed_relay_urls_or_inject_pin
 
     // Sync against the rogue registry returning `allowed_relay_urls = ["https://evil-relay.example"]`
     // and `pinned_relay_url = "https://evil-relay.example"` -> MUST IGNORE unsigned rogue relay!
-    let outcome = sync_pen_once(&mut store, &hot, &owner, "myfarm", None, false, true)
+    let outcome = sync_pen_once_core(&mut store, &hot, &owner, "myfarm", None, false, true)
         .await
         .expect("sync succeeds while ignoring rogue unsigned relays");
     assert_eq!(
@@ -754,7 +754,7 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
 
     use super::{
         load_or_init_master_seed, set_pen_relays, store_device_hybrid_kem, store_pen_gmk,
-        sync_pen_once, unix_now_secs,
+        sync_pen_once_core, unix_now_secs,
     };
     use crate::registry_client::WrapUpload;
     use crate::state::{
@@ -1014,7 +1014,7 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
 
     // Client A (still on epoch 1 with retired owner_signed_relay_urls = R) syncs directly across
     // epoch 1 -> epoch 2 and MUST clear owner_signed_relay_urls cleanly and adopt fallback relays!
-    let synced_a = sync_pen_once(&mut store_a, &hot_a, &owner_a, "clearpen", None, false, true)
+    let synced_a = sync_pen_once_core(&mut store_a, &hot_a, &owner_a, "clearpen", None, false, true)
         .await
         .expect("client syncing across epoch 1 -> 2 succeeds");
     assert_eq!(synced_a.owner_epoch, 2);
@@ -1070,7 +1070,7 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
     rec_b.directory_seq = 1;
     store_b.upsert_pen(rec_b).unwrap();
 
-    let synced_b = sync_pen_once(&mut store_b, &hot_a, &owner_a, "clearpen", None, false, true)
+    let synced_b = sync_pen_once_core(&mut store_b, &hot_a, &owner_a, "clearpen", None, false, true)
         .await
         .expect("client B syncing epoch 1 -> 2 replaces retired relays with epoch-2 relays");
     assert_eq!(
@@ -1487,7 +1487,7 @@ impl ShareAssignE2eFixture {
     }
 
     async fn sync_client(&mut self) -> anyhow::Result<super::SyncPenOutcome> {
-        super::sync_pen_once(
+        super::sync_pen_once_core(
             &mut self.client_store,
             &self.client_hot,
             &self.client_vault,
@@ -2324,8 +2324,8 @@ fn i177_wipe_pen_local_state_never_follows_symlinks_or_junctions_in_pens_and_pob
         (pen_junction, pobox_junction)
     };
 
-    let report = super::wipe_pen_local_state(&mut store, &hot, &owner, &rec, false, true)
-        .expect("wipe_pen_local_state succeeds without following symlinks/junctions");
+    let report = super::wipe_pen_local_state_core(&mut store, &hot, &owner, &rec, false, true)
+        .expect("wipe_pen_local_state_core succeeds without following symlinks/junctions");
     assert_eq!(report.group_id, fix.group_id);
     assert_eq!(report.remaining_pens, 0);
 
@@ -2351,13 +2351,13 @@ fn i177_wipe_pen_local_state_never_follows_symlinks_or_junctions_in_pens_and_pob
     assert_eq!(
         std::fs::read(&outside_pen_dir_file).expect("outside pen dir canary must remain readable"),
         canary_pen_bytes,
-        "wipe_pen_local_state must NEVER follow directory symlink/junction in pens/<gid>/ to outside target"
+        "wipe_pen_local_state_core must NEVER follow directory symlink/junction in pens/<gid>/ to outside target"
     );
     assert_eq!(
         std::fs::read(&outside_pobox_dir_file)
             .expect("outside pobox dir canary must remain readable"),
         canary_pobox_bytes,
-        "wipe_pen_local_state must NEVER follow directory symlink/junction in pobox/<gid>/ to outside target"
+        "wipe_pen_local_state_core must NEVER follow directory symlink/junction in pobox/<gid>/ to outside target"
     );
 
     #[cfg(unix)]
@@ -2366,13 +2366,13 @@ fn i177_wipe_pen_local_state_never_follows_symlinks_or_junctions_in_pens_and_pob
             std::fs::read(&outside_pen_file)
                 .expect("outside pen file canary must remain readable"),
             canary_pen_bytes,
-            "wipe_pen_local_state must NEVER follow file symlink in pens/<gid>/ to outside target"
+            "wipe_pen_local_state_core must NEVER follow file symlink in pens/<gid>/ to outside target"
         );
         assert_eq!(
             std::fs::read(&outside_pobox_file)
                 .expect("outside pobox file canary must remain readable"),
             canary_pobox_bytes,
-            "wipe_pen_local_state must NEVER follow file symlink in pobox/<gid>/ to outside target"
+            "wipe_pen_local_state_core must NEVER follow file symlink in pobox/<gid>/ to outside target"
         );
     }
 

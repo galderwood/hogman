@@ -29,10 +29,10 @@ use crate::mock_registry::MockRegistry;
 use crate::ops::{
     BlankMachineEnrollConfig, RecoveryDeviceRiskFlag, RecoveryExecuteOptions,
     RecoveryRevocationPolicy, execute_recover_rotate_owner_phase1_only,
-    execute_recover_rotate_owner_with_options, load_or_init_master_seed, load_owner_secret_key,
-    load_staged_recovery, load_verified_pen_gmk, plan_blank_machine_recovery, plan_recover_rotate_owner_with_options, resume_staged_recovery,
+    execute_recover_rotate_owner_with_options_no_republish, load_or_init_master_seed, load_owner_secret_key,
+    load_staged_recovery, load_verified_pen_gmk, plan_blank_machine_recovery, plan_recover_rotate_owner_with_options, resume_staged_recovery_no_republish,
     store_device_hybrid_kem, store_owner_kem_keypair, store_owner_secret_key, store_pen_gmk,
-    sync_pen_once, unix_now_secs,
+    sync_pen_once_core, unix_now_secs,
 };
 use crate::registry_client::{RegistryClient, WrapUpload};
 use crate::state::{ClientStore, PenClientRecord, open_hot_keychain, open_owner_vault};
@@ -562,7 +562,7 @@ async fn d134_all_risk_signals_and_emit_checkpoint_compaction_evasion() {
     //        (unblocked recovery invariant) and re-issues CERT_GRANT_NO_EXPIRY_UNIX!
     let hot = open_hot_keychain(&fx.owner_dir).unwrap();
     let owner = open_owner_vault(&fx.owner_dir).unwrap();
-    let rec_out = Box::pin(execute_recover_rotate_owner_with_options(
+    let rec_out = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut store_mut,
         &hot,
         &owner,
@@ -673,7 +673,7 @@ async fn d134_blank_machine_surgical_and_owner_handle_inheritance_never_hijacks_
     }
 
     // 3. Attempting to inherit another member's handle ("alice") MUST FAIL CLOSED!
-    let hijack_err = Box::pin(execute_recover_rotate_owner_with_options(
+    let hijack_err = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut blank_store,
         &blank_hot,
         &blank_owner,
@@ -696,7 +696,7 @@ async fn d134_blank_machine_surgical_and_owner_handle_inheritance_never_hijacks_
     assert!(hijack_err.to_string().contains("another active member"));
 
     // 4. Execute surgical blank-machine recovery inheriting owner's own handle automatically!
-    let out = Box::pin(execute_recover_rotate_owner_with_options(
+    let out = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut blank_store,
         &blank_hot,
         &blank_owner,
@@ -747,8 +747,8 @@ async fn d134_blank_machine_surgical_and_owner_handle_inheritance_never_hijacks_
     assert!(final_dir.members.contains_key(&alice_pk));
     assert!(final_dir.shares.contains_key("web--blankpen"));
 
-    // Blank machine is Active and passes full sync_pen_once cleanly!
-    sync_pen_once(
+    // Blank machine is Active and passes full sync_pen_once_core cleanly!
+    sync_pen_once_core(
         &mut blank_store,
         &blank_hot,
         &blank_owner,
@@ -802,7 +802,7 @@ async fn d134_blank_machine_stolen_phase_b_zero_survivor_restores_retired_handle
     assert!(plan.kept_devices.is_empty());
     assert_eq!(plan.revoked_devices.len(), 2);
 
-    let out = Box::pin(execute_recover_rotate_owner_with_options(
+    let out = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut blank_store,
         &blank_hot,
         &blank_owner,
@@ -1003,7 +1003,7 @@ async fn d134_compacted_pen_backfilled_lookup_wrap_tampered_stale_wrap_and_stale
     let mut blank_store_mut = blank_store;
     let blank_hot = open_hot_keychain(&blank_dir).unwrap();
     let blank_owner = open_owner_vault(&blank_dir).unwrap();
-    let append_err = Box::pin(execute_recover_rotate_owner_with_options(
+    let append_err = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut blank_store_mut,
         &blank_hot,
         &blank_owner,
@@ -1246,7 +1246,7 @@ async fn d134_degraded_pre_upgrade_compacted_pen_omitted_wrap_pubkey_only_mode()
             revoked_devices: BTreeSet::from([alice_pk]),
         })
         .unwrap();
-    let out = Box::pin(execute_recover_rotate_owner_with_options(
+    let out = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut blank_store,
         &blank_hot,
         &blank_owner,
@@ -1358,7 +1358,7 @@ async fn d134_crash_after_rotate_owner_resume_restores_retired_handles_both_case
     .expect("rerun plan after crash must succeed");
     assert!(resume_plan.has_staged_resume);
 
-    let resumed_out = Box::pin(execute_recover_rotate_owner_with_options(
+    let resumed_out = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut blank_store,
         &blank_hot,
         &blank_owner,
@@ -1417,7 +1417,7 @@ async fn d134_crash_after_rotate_owner_resume_restores_retired_handles_both_case
     fx.shutdown().await;
 
     // --- Crash Case A: Enrolled surgical recovery killed right after registry commits seq N
-    //     BEFORE client promotes pending owner keys, then resumed via `resume_staged_recovery`! ---
+    //     BEFORE client promotes pending owner keys, then resumed via `resume_staged_recovery_no_republish`! ---
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -1532,7 +1532,7 @@ async fn d134_crash_after_rotate_owner_resume_restores_retired_handles_both_case
     )
     .await
     .unwrap();
-    let _drop_err = Box::pin(execute_recover_rotate_owner_with_options(
+    let _drop_err = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut o_store,
         &o_hot,
         &o_owner,
@@ -1567,8 +1567,8 @@ async fn d134_crash_after_rotate_owner_resume_restores_retired_handles_both_case
         .join(format!("{}-recover.json", fx2.group_id.to_hex()));
     std::fs::write(&staged_path, serde_json::to_vec_pretty(&staged_on_disk).unwrap()).unwrap();
 
-    // Resume directly via `resume_staged_recovery`!
-    let resumed2 = Box::pin(resume_staged_recovery(
+    // Resume directly via `resume_staged_recovery_no_republish`!
+    let resumed2 = Box::pin(resume_staged_recovery_no_republish(
         &mut o_store,
         &o_hot,
         &o_owner,
@@ -1578,7 +1578,7 @@ async fn d134_crash_after_rotate_owner_resume_restores_retired_handles_both_case
         true,
     ))
     .await
-    .expect("resume_staged_recovery after pre-promotion crash must succeed");
+    .expect("resume_staged_recovery_no_republish after pre-promotion crash must succeed");
 
     assert!(resumed2.resumed_from_staged_recovery);
     assert_eq!(resumed2.new_owner_epoch, 2);
@@ -1759,7 +1759,7 @@ async fn d134_confirmed_surviving_hosts_rejects_client_only_survivor_with_zero_m
     .unwrap();
     assert!(plan.kept_devices.contains(&client_pk));
 
-    let err = Box::pin(execute_recover_rotate_owner_with_options(
+    let err = Box::pin(execute_recover_rotate_owner_with_options_no_republish(
         &mut store,
         &hot,
         &owner,

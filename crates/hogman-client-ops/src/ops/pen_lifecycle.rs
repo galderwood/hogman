@@ -27,7 +27,7 @@ use crate::state::{
     PenLifecycleStatus, canonical_share_scope_key,
 };
 
-use super::pen_wipe::{LocalPenWipeReport, wipe_pen_local_state};
+use super::pen_wipe::{LocalPenWipeReport, wipe_pen_local_state_core};
 use super::sync::{
     apply_pen_sync_result, fetch_pen_sync_network_with_owner_fallback, prepare_pen_sync,
 };
@@ -679,7 +679,7 @@ pub async fn execute_pen_cancel_delete(
 /// and unconditionally wiping all local state belonging to this pen.
 ///
 /// Refuses to run when the local device holds the pen's owner signing key (`sk_owner`).
-pub async fn execute_leave_pen(
+pub async fn execute_leave_pen_core(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
     owner: &dyn OwnerKeyVaultStore,
@@ -893,7 +893,7 @@ pub async fn execute_leave_pen(
         }
     }
 
-    let wipe = wipe_pen_local_state(
+    let wipe = wipe_pen_local_state_core(
         store,
         hot,
         owner,

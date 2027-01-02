@@ -21,7 +21,7 @@ use crate::mock_registry::MockRegistry;
 use crate::ops::{
     PenTarget, ResolveDeviceOpts, ResolvedDeviceMatch, load_or_init_master_seed,
     load_verified_pen_gmk, parse_pen_target, resolve_target_devices, store_device_hybrid_kem,
-    store_owner_kem_keypair, store_owner_secret_key, store_pen_gmk, sync_pen_once,
+    store_owner_kem_keypair, store_owner_secret_key, store_pen_gmk, sync_pen_once_core,
 };
 use crate::registry_client::{RegistryClient, WrapUpload};
 use crate::state::{
@@ -223,7 +223,7 @@ impl LivePenFixture {
         dev_rec.pen_apex = "pens.example".to_owned();
         dev_store.upsert_pen(dev_rec).unwrap();
 
-        sync_pen_once(
+        sync_pen_once_core(
             &mut dev_store,
             &dev_hot,
             &dev_owner,
@@ -462,7 +462,7 @@ async fn s7_server_enable_half_failure_retry_skips_set_device_host_and_issues_mi
     fx.shutdown().await;
 }
 
-/// Low: `recover_rotate_owner` stages `sk_owner_new` and `owner_kem_new` in pending keychain slots
+/// Low: `recover_rotate_owner_core` stages `sk_owner_new` and `owner_kem_new` in pending keychain slots
 /// BEFORE POSTing `RotateOwner`, leaves active keys untouched if POST fails, and promotes + clears
 /// pending slots only on accept!
 #[tokio::test]
@@ -510,7 +510,7 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
         })
         .unwrap();
 
-    let fail_err = crate::ops::recover_rotate_owner(
+    let fail_err = crate::ops::recover_rotate_owner_core(
         &mut store,
         &hot,
         &owner,
@@ -555,7 +555,7 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
 
     // 2. Heal proxy and run RotateOwner -> active keys promoted, pending slots cleaned up!
     fault_on.store(false, Ordering::SeqCst);
-    let rec_out = crate::ops::recover_rotate_owner(
+    let rec_out = crate::ops::recover_rotate_owner_core(
         &mut store,
         &hot,
         &owner,
@@ -616,7 +616,7 @@ async fn low_daemon_revocation_clears_matching_default_pen_only() {
         let mut s = ClientStore::open(alice_dir.clone()).unwrap();
         let hot = open_hot_keychain(&alice_dir).unwrap();
         let owner = open_owner_vault(&alice_dir).unwrap();
-        let _ = sync_pen_once(&mut s, &hot, &owner, "myfarm", None, false, true)
+        let _ = sync_pen_once_core(&mut s, &hot, &owner, "myfarm", None, false, true)
             .await
             .unwrap();
     }
@@ -655,7 +655,7 @@ async fn low_daemon_revocation_clears_matching_default_pen_only() {
         s.save_pen_authority_log(&verified_st).unwrap();
         let hot = open_hot_keychain(&alice_dir).unwrap();
         let owner = open_owner_vault(&alice_dir).unwrap();
-        let out = sync_pen_once(&mut s, &hot, &owner, "myfarm", None, false, true)
+        let out = sync_pen_once_core(&mut s, &hot, &owner, "myfarm", None, false, true)
             .await
             .unwrap();
         assert!(out.layer0_revocation_confirmed);
@@ -719,7 +719,7 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
     let alice1_owner = open_owner_vault(&alice1_dir).unwrap();
 
     // Baseline sync for alice1: seeds `notified_member_devices = {alice1}` with 0 notices.
-    let base_out = sync_pen_once(
+    let base_out = sync_pen_once_core(
         &mut alice1_store,
         &alice1_hot,
         &alice1_owner,
@@ -761,7 +761,7 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
 
     // Sync #1 while log is 1 entry behind: directory saved with alice2_pk, ZERO notice yet,
     // and alice2_pk is NOT recorded in `notified_member_devices`!
-    let behind_out = sync_pen_once(
+    let behind_out = sync_pen_once_core(
         &mut alice1_store,
         &alice1_hot,
         &alice1_owner,
@@ -799,7 +799,7 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
         .unwrap();
 
     // Sync #2: log caught up -> MUST detect and enqueue NewMemberDevice for alice2_pk!
-    let caught_up_out = sync_pen_once(
+    let caught_up_out = sync_pen_once_core(
         &mut alice1_store,
         &alice1_hot,
         &alice1_owner,
@@ -886,7 +886,7 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
         .unwrap();
 
     // Sync alice1 after Frozen recovery: MUST detect ONLY `alice3_pk` (not already-notified `alice2_pk`)!
-    let recovered_out = sync_pen_once(
+    let recovered_out = sync_pen_once_core(
         &mut alice1_store,
         &alice1_hot,
         &alice1_owner,
@@ -913,9 +913,9 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
     fx.shutdown().await;
 }
 
-/// N5 regression: when `recover_rotate_owner` submits `RotateOwner`, the registry COMMITS it,
+/// N5 regression: when `recover_rotate_owner_core` submits `RotateOwner`, the registry COMMITS it,
 /// and the HTTP response is dropped before the client promotes its staged pending keys, a
-/// subsequent `sync_pen_once` MUST promote BOTH `pending_owner_key` and `pending_owner_kem_key`
+/// subsequent `sync_pen_once_core` MUST promote BOTH `pending_owner_key` and `pending_owner_kem_key`
 /// into their active slots and clear both pending slots (and also delete definitively stale
 /// pending slots on subsequent syncs).
 #[tokio::test]
@@ -1009,8 +1009,8 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
         })
         .unwrap();
 
-    // 1. Run `recover_rotate_owner` -> registry commits epoch 2, client sees dropped HTTP error!
-    let _drop_err = crate::ops::recover_rotate_owner(
+    // 1. Run `recover_rotate_owner_core` -> registry commits epoch 2, client sees dropped HTTP error!
+    let _drop_err = crate::ops::recover_rotate_owner_core(
         &mut store,
         &hot,
         &owner,
@@ -1022,7 +1022,7 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
         true,
     )
     .await
-    .expect_err("dropped HTTP response after commit must surface error to recover_rotate_owner");
+    .expect_err("dropped HTTP response after commit must surface error to recover_rotate_owner_core");
 
     // Verify registry committed epoch 2 while local active keys are still epoch 1 and pending keys staged!
     let reg_st = fx.registry.authority_state(group_id).unwrap();
@@ -1050,7 +1050,7 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
             .expect("pending_owner_kem_key must be staged");
     assert_eq!(staged_kem_epoch, 2);
 
-    // 2. Restore direct registry URL and run `sync_pen_once` -> BOTH pending slots MUST promote
+    // 2. Restore direct registry URL and run `sync_pen_once_core` -> BOTH pending slots MUST promote
     //    to active slots and BOTH pending slots MUST be cleared!
     store
         .mutate_pen_atomic(&group_id, |r| {
@@ -1058,7 +1058,7 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
             Ok(())
         })
         .unwrap();
-    let sync_out = sync_pen_once(&mut store, &hot, &owner, "n5pen", None, false, true)
+    let sync_out = sync_pen_once_core(&mut store, &hot, &owner, "n5pen", None, false, true)
         .await
         .expect("sync after dropped RotateOwner response must succeed");
     assert_eq!(sync_out.owner_epoch, 2);
@@ -1093,7 +1093,7 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
     let stale_kem = HybridKemKeyPair::generate().unwrap();
     crate::ops::store_pending_owner_secret_key(&owner, group_id, 2, &stale_sk).unwrap();
     crate::ops::store_pending_owner_kem_keypair(&owner, group_id, 2, &stale_kem).unwrap();
-    let _ = sync_pen_once(&mut store, &hot, &owner, "n5pen", None, false, true)
+    let _ = sync_pen_once_core(&mut store, &hot, &owner, "n5pen", None, false, true)
         .await
         .unwrap();
     assert!(
@@ -1139,7 +1139,7 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
     crate::ops::store_pending_owner_kem_keypair(&owner, group_id, 2, &staged_kem_e2).unwrap();
 
     // 2. Sync against pre-rotate state (`owner_epoch = 1`) -> BOTH pending slots MUST survive!
-    let pre_sync = sync_pen_once(&mut store, &hot, &owner, "sf1pen", None, false, true)
+    let pre_sync = sync_pen_once_core(&mut store, &hot, &owner, "sf1pen", None, false, true)
         .await
         .expect("pre-rotate sync must succeed");
     assert_eq!(pre_sync.owner_epoch, 1);
@@ -1179,7 +1179,7 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
         .await
         .unwrap();
 
-    let post_e2 = sync_pen_once(&mut store, &hot, &owner, "sf1pen", None, false, true)
+    let post_e2 = sync_pen_once_core(&mut store, &hot, &owner, "sf1pen", None, false, true)
         .await
         .expect("sync after matching RotateOwner must succeed");
     assert_eq!(post_e2.owner_epoch, 2);
@@ -1242,7 +1242,7 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
         .await
         .unwrap();
 
-    let post_e3 = sync_pen_once(&mut store, &hot, &owner, "sf1pen", None, false, true)
+    let post_e3 = sync_pen_once_core(&mut store, &hot, &owner, "sf1pen", None, false, true)
         .await
         .expect("sync after mismatched RotateOwner(3) must succeed");
     assert_eq!(post_e3.owner_epoch, 3);
@@ -1284,7 +1284,7 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
     let mut alice1_store = ClientStore::open(alice1_dir.clone()).unwrap();
     let alice1_hot = open_hot_keychain(&alice1_dir).unwrap();
     let alice1_owner = open_owner_vault(&alice1_dir).unwrap();
-    let _ = sync_pen_once(
+    let _ = sync_pen_once_core(
         &mut alice1_store,
         &alice1_hot,
         &alice1_owner,
@@ -1314,7 +1314,7 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
         .await;
 
     // First v0.2.2 sync on `alice1` MUST seed from `prev_dir` and announce `alice2_pk`!
-    let upgrade_sync = sync_pen_once(
+    let upgrade_sync = sync_pen_once_core(
         &mut alice1_store,
         &alice1_hot,
         &alice1_owner,
@@ -1364,7 +1364,7 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
     .await
     .unwrap();
 
-    let _ = sync_pen_once(
+    let _ = sync_pen_once_core(
         &mut alice1_store,
         &alice1_hot,
         &alice1_owner,
@@ -1396,7 +1396,7 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
     use std::collections::BTreeSet;
 
     use crate::ops::{
-        RecoveryRevocationPolicy, decrypt_latest_directory, recover_rotate_owner,
+        RecoveryRevocationPolicy, decrypt_latest_directory, recover_rotate_owner_core,
     };
     use hogman_dag::{MAX_RETIRED_HANDLES, MEMBER_ID_LEN, SignedDirectorySnapshot};
 
@@ -1489,7 +1489,7 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
         })
         .unwrap();
 
-    let out1 = Box::pin(recover_rotate_owner(
+    let out1 = Box::pin(recover_rotate_owner_core(
         &mut owner_store,
         &owner_hot,
         &owner_vault,
@@ -1616,7 +1616,7 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
         })
         .unwrap();
 
-    let out2 = Box::pin(recover_rotate_owner(
+    let out2 = Box::pin(recover_rotate_owner_core(
         &mut owner_store,
         &owner_hot,
         &owner_vault,
@@ -1649,7 +1649,7 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
     assert_eq!(dir_3.members[&fx.owner_dev_pk].member_id, Some(mid_owner));
 
     // Subsequent recover preserves both the 512 retired_handles AND exact handles_exhausted_at_unix!
-    let out3 = Box::pin(recover_rotate_owner(
+    let out3 = Box::pin(recover_rotate_owner_core(
         &mut owner_store,
         &owner_hot,
         &owner_vault,
@@ -1677,7 +1677,7 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
     // pen, RotateOwner MUST succeed with a clean empty DirectorySnapshot (`members: {}`,
     // `retired_handles: {}`, `shares: {}`, `pen_slug_binding` + `owner_ek` set) that satisfies
     // `validate_identity_invariants()` on all existing binaries instead of locking out recovery!
-    let out4 = Box::pin(recover_rotate_owner(
+    let out4 = Box::pin(recover_rotate_owner_core(
         &mut owner_store,
         &owner_hot,
         &owner_vault,
@@ -2058,7 +2058,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
 /// 5. Self-revoking a member's last device is retired into `retired_handles` by
 ///    `reconcile_retired_handles_with_state` on next owner directory publish (and latches
 ///    `handles_exhausted_at_unix` at 512 without failing).
-/// 6. `recover_rotate_owner` with `clear_retired_handles=true` clears `retired_handles`,
+/// 6. `recover_rotate_owner_core` with `clear_retired_handles=true` clears `retired_handles`,
 ///    `handles_exhausted_at_unix`, and `pending_restored_member_ids`.
 #[tokio::test]
 async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
@@ -2067,10 +2067,10 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
         submit_pobox_knock,
     };
     use crate::ops::{
-        RecoveryRevocationPolicy, execute_leave_pen, execute_recover_rotate_owner, kick_devices,
+        RecoveryRevocationPolicy, execute_leave_pen_core, execute_recover_rotate_owner_core, kick_devices,
         plan_recover_rotate_owner_with_options, plan_restore_member, publish_directory,
         reconcile_retired_handles_with_state, rename_member, restore_member,
-        set_pen_members_can_host, sync_pen_once,
+        set_pen_members_can_host, sync_pen_once_core,
     };
     use hogman_dag::{MAX_RETIRED_HANDLES, MemberProfile};
 
@@ -2299,7 +2299,7 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
     let bob_hot = open_hot_keychain(&bob_dir).unwrap();
     let bob_owner = open_owner_vault(&bob_dir).unwrap();
-    sync_pen_once(
+    sync_pen_once_core(
         &mut bob_store,
         &bob_hot,
         &bob_owner,
@@ -2310,7 +2310,7 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     )
     .await
     .unwrap();
-    execute_leave_pen(
+    execute_leave_pen_core(
         &mut bob_store,
         &bob_hot,
         &bob_owner,
@@ -2503,7 +2503,7 @@ async fn v0215_layer1_phase_b_rename_restore_self_revoke_and_recover_clear() {
     assert!(rec_plan.clear_retired_handles);
     assert!(rec_plan.retired_handles_count >= 2); // alice + bobby
 
-    let rec_out = execute_recover_rotate_owner(
+    let rec_out = execute_recover_rotate_owner_core(
         &mut o_store,
         &o_hot,
         &o_owner,

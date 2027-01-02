@@ -535,7 +535,7 @@ mod perf002_tests {
     use crate::ops::sync::{
         FetchedPenSync, apply_pen_sync_result, fetch_pen_sync_network,
         fetch_pen_sync_network_with_owner_fallback, prepare_pen_sync,
-        sync_authority_state_from_registry, sync_pen_once,
+        sync_authority_state_from_registry, sync_pen_once_core,
     };
     use crate::ops::{
         load_or_init_master_seed, store_device_hybrid_kem, store_owner_kem_keypair,
@@ -1132,9 +1132,9 @@ mod perf002_tests {
             "logs/<gid>.json must be atomically rewritten when entries advance"
         );
 
-        // Advance one more entry and verify sync_pen_once also uses incremental since_seq == 3.
+        // Advance one more entry and verify sync_pen_once_core also uses incremental since_seq == 3.
         h.append_set_device_host(dev2.public_key(), false);
-        let outcome = sync_pen_once(
+        let outcome = sync_pen_once_core(
             &mut h.store,
             &h.hot,
             &h.owner,
@@ -1144,7 +1144,7 @@ mod perf002_tests {
             true,
         )
             .await
-            .expect("sync_pen_once 3 -> 4");
+            .expect("sync_pen_once_core 3 -> 4");
         assert_eq!(outcome.head_seq, 4);
         assert_eq!(h.server_state.take_recorded_since_seqs(), vec![3]);
         let reloaded = h

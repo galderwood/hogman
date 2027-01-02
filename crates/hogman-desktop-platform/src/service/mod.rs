@@ -1130,21 +1130,19 @@ fn env_var_truthy(name: &str) -> bool {
     })
 }
 
-/// Best-effort uninstall of the per-user daemon service after wiping the final local pen.
-///
-/// Only runs when `remaining_pens == 0`, `using_default_state_dir` is `true`, and
-/// `HOGMAN_NO_SERVICE` is unset/falsy. Returns `true` iff a service descriptor was removed.
-pub fn maybe_uninstall_daemon_service_after_wipe(
-    state_dir: &Path,
+/// Testable helper for [`maybe_uninstall_daemon_service_after_wipe`] accepting explicit runner
+/// and `no_service_env` flag.
+pub(crate) fn maybe_uninstall_daemon_service_after_wipe_with(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
     remaining_pens: usize,
     using_default_state_dir: bool,
+    no_service_env: bool,
 ) -> bool {
-    if remaining_pens != 0 || !using_default_state_dir || env_var_truthy("HOGMAN_NO_SERVICE") {
+    if remaining_pens != 0 || !using_default_state_dir || no_service_env {
         return false;
     }
-    let env = ServiceEnv::from_system(state_dir.to_path_buf());
-    let runner = SystemCommandRunner::new();
-    match uninstall_service(&env, &runner, ServiceKind::Daemon) {
+    match uninstall_service(env, runner, ServiceKind::Daemon) {
         Ok(outcome) => outcome.removed,
         Err(err) => {
             tracing::warn!(
@@ -1155,4 +1153,24 @@ pub fn maybe_uninstall_daemon_service_after_wipe(
             false
         }
     }
+}
+
+/// Best-effort uninstall of the per-user daemon service after wiping the final local pen.
+///
+/// Only runs when `remaining_pens == 0`, `using_default_state_dir` is `true`, and
+/// `HOGMAN_NO_SERVICE` is unset/falsy. Returns `true` iff a service descriptor was removed.
+pub fn maybe_uninstall_daemon_service_after_wipe(
+    state_dir: &Path,
+    remaining_pens: usize,
+    using_default_state_dir: bool,
+) -> bool {
+    let env = ServiceEnv::from_system(state_dir.to_path_buf());
+    let runner = SystemCommandRunner::new();
+    maybe_uninstall_daemon_service_after_wipe_with(
+        &env,
+        &runner,
+        remaining_pens,
+        using_default_state_dir,
+        env_var_truthy("HOGMAN_NO_SERVICE"),
+    )
 }

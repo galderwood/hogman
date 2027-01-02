@@ -191,7 +191,7 @@ fn wipe_pending_invites_for_pen(state_dir: &Path, _gid: &GroupId, gid_hex: &str)
 ///
 /// Desktop callers (`hogman-host-ops::wipe_pen_local_state`) additionally uninstall the per-user
 /// daemon service when `remaining_pens == 0 && using_default_state_dir`.
-pub fn wipe_pen_local_state(
+pub fn wipe_pen_local_state_core(
     store: &mut ClientStore,
     hot: &dyn HotKeychainStore,
     owner: &dyn OwnerKeyVaultStore,
